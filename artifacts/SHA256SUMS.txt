@@ -2,3 +2,8 @@
 43dc4b8854250965c05af1d8b5b771a564c6c5809f9420658f61bae43a552e3c  kmno4-Image-7.3.10-fulllto-cnb
 dfe56a055fda0bb64dc2eb9a8912b84004ed68b07d4454563f59857ce6fb3b24  kmno4-odin-7.3.10-cnb.dtb
 9f86a92e3893424ea68042e520a4dbe00acd9a0966af13f1810c89f0a3096f57  kmno4-Image-5.4-clang11-bakasu-cnb
+87ec0b37f6c1fcf07a510e07d81a0bfc90ad86f7908348e97a7566f7d28a56c7  kmno4-54-clang11-modules.tar.gz
+ca3dd0815b5b39ab8a3205e81d0f620432485f9069bb1ea6f05de709db39a678  kmno4-54-clang11-modules-manifest.tsv
+a5134b38eb90ea3f68963861fdc28894de3d3a061cd5156d9482d7908019bc59  Image-7.3.10-KMnO4-odin-lto-none-UNTESTED
+342f5d3faf6147fe62a0addec86570db8b63ce6d91fe57bb84e093ed9a318f69  Image-7.3.10-KMnO4-odin-full-lto-UNTESTED
+ebad4717c3e898252ee3ba45a0d44ca83faf7d94a2d21944538e7a84b6f7d1ec  sm8350-xiaomi-odin.dtb

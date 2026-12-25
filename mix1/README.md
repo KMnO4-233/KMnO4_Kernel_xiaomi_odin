@@ -10,3 +10,13 @@
 Image.gz-dtb，未验证启动。MIX 1 阶段 0–3 已完成（下游内核首次
 全量编译成功、20 个 DTB 与原厂逐字节一致，均未验证启动）。任何后续补入的镜像同样未验证启动、
 禁止直接 flash，改 GPT 分区前须先给备份/救砖清单并取得明确确认。
+
+## 阶段 4 补入（2026-12-26，未验证启动）
+
+- `reports/STAGE4-B1-EROFS-2026-12-26.md` — BPF B1 实施 + erofs 回移定案实验报告。
+- `kernel/patches/stage4/0001-bpf-b1-uapi-maps-prog-bpffs.patch`、`0002-erofs-5.4-backport-to-3.18.patch`、`b1-erofs.config`。
+- `Image.gz-dtb.b1-unverified`（22,163,916 B，SHA-256 `f0cf720b…`）— B1 版。
+- `Image.gz-dtb.b1-erofs-unverified`（22,187,973 B，SHA-256 `e70f738c…`）— B1+erofs 版。
+
+以上产物**已编译、未验证启动**，不声称可刷/可启动；禁止直接 flash，
+刷写或改 GPT 分区前须先给备份/救砖清单并取得明确确认。

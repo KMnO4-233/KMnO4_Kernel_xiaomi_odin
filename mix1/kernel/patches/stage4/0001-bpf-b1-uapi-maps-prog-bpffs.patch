@@ -1,0 +1,2401 @@
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index cb4156a2..a1d04f22 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -20,10 +20,24 @@ struct bpf_map_ops {
+ 	void (*map_free)(struct bpf_map *);
+ 	int (*map_get_next_key)(struct bpf_map *map, void *key, void *next_key);
+ 
+-	/* funcs callable from userspace and from eBPF programs */
++	/* funcs callable from userspace and from eBPF programs.
++	 * MIX1 B1: update/delete gained the UAPI flags argument
++	 * (BPF_ANY/BPF_NOEXIST/BPF_EXIST); lookup keeps the old
++	 * signature because the program-side helper has no flags.
++	 */
+ 	void *(*map_lookup_elem)(struct bpf_map *map, void *key);
+-	int (*map_update_elem)(struct bpf_map *map, void *key, void *value);
+-	int (*map_delete_elem)(struct bpf_map *map, void *key);
++	int (*map_update_elem)(struct bpf_map *map, void *key, void *value,
++			       u64 flags);
++	int (*map_delete_elem)(struct bpf_map *map, void *key, u64 flags);
++	/* userspace-only percpu-aware copy helpers; NULL means the
++	 * syscall layer copies value_size bytes from map_lookup_elem().
++	 * Percpu maps set these because the UAPI value is an array of
++	 * per-CPU slots while the program side sees this CPU's slot.
++	 */
++	int (*map_lookup_elem_user)(struct bpf_map *map, void *key,
++				    void *value);
++	int (*map_update_elem_user)(struct bpf_map *map, void *key,
++				    void *value, u64 flags);
+ };
+ 
+ struct bpf_map {
+@@ -32,10 +46,17 @@ struct bpf_map {
+ 	u32 key_size;
+ 	u32 value_size;
+ 	u32 max_entries;
++	u32 map_flags;
++	char name[BPF_OBJ_NAME_LEN];
+ 	struct bpf_map_ops *ops;
+ 	struct work_struct work;
+ };
+ 
++/* common map_create validation shared by B1 map implementations */
++int bpf_map_init_from_attr(struct bpf_map *map, union bpf_attr *attr);
++bool bpf_map_is_percpu(const struct bpf_map *map);
++u32 bpf_map_value_size_user(const struct bpf_map *map);
++
+ struct bpf_map_type_list {
+ 	struct list_head list_node;
+ 	struct bpf_map_ops *ops;
+@@ -44,7 +65,9 @@ struct bpf_map_type_list {
+ 
+ void bpf_register_map_type(struct bpf_map_type_list *tl);
+ void bpf_map_put(struct bpf_map *map);
++void bpf_map_inc(struct bpf_map *map);
+ struct bpf_map *bpf_map_get(struct fd f);
++int bpf_map_new_fd(struct bpf_map *map);
+ 
+ /* function argument constraints */
+ enum bpf_arg_type {
+@@ -64,6 +87,7 @@ enum bpf_arg_type {
+ 	ARG_CONST_STACK_SIZE,	/* number of bytes accessed from stack */
+ 
+ 	ARG_ANYTHING,		/* any (initialized) argument is ok */
++	ARG_PTR_TO_CTX,		/* pointer to program context (sk_buff in B1) */
+ };
+ 
+ /* type of values returned from helper functions */
+@@ -123,6 +147,8 @@ struct bpf_prog_aux {
+ 	atomic_t refcnt;
+ 	bool is_gpl_compatible;
+ 	enum bpf_prog_type prog_type;
++	enum bpf_attach_type expected_attach_type;
++	char name[BPF_OBJ_NAME_LEN];
+ 	struct bpf_verifier_ops *ops;
+ 	struct bpf_map **used_maps;
+ 	u32 used_map_cnt;
+@@ -131,7 +157,17 @@ struct bpf_prog_aux {
+ };
+ 
+ void bpf_prog_put(struct bpf_prog *prog);
++void bpf_prog_inc(struct bpf_prog *prog);
+ struct bpf_prog *bpf_prog_get(u32 ufd);
++struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type);
++int bpf_prog_new_fd(struct bpf_prog *prog);
++
++/* B1 basic helpers (kernel/bpf/helpers.c) */
++const struct bpf_func_proto *bpf_base_func_proto(enum bpf_func_id func_id);
++
++/* bpffs pin/get (kernel/bpf/inode.c) */
++int bpf_obj_pin(union bpf_attr *attr);
++int bpf_obj_get(union bpf_attr *attr);
+ /* verify correctness of eBPF program */
+ int bpf_check(struct bpf_prog *fp, union bpf_attr *attr);
+ 
+diff --git a/include/linux/filter.h b/include/linux/filter.h
+index 954f6dfd..68a32870 100644
+--- a/include/linux/filter.h
++++ b/include/linux/filter.h
+@@ -385,6 +385,7 @@ int bpf_prog_create(struct bpf_prog **pfp, struct sock_fprog_kern *fprog);
+ void bpf_prog_destroy(struct bpf_prog *fp);
+ 
+ int sk_attach_filter(struct sock_fprog *fprog, struct sock *sk);
++int sk_attach_bpf(u32 ufd, struct sock *sk);
+ int sk_detach_filter(struct sock *sk);
+ 
+ int bpf_check_classic(const struct sock_filter *filter, unsigned int flen);
+diff --git a/include/uapi/asm-generic/socket.h b/include/uapi/asm-generic/socket.h
+index ea0796bd..524b7201 100644
+--- a/include/uapi/asm-generic/socket.h
++++ b/include/uapi/asm-generic/socket.h
+@@ -43,6 +43,7 @@
+ #define SO_ATTACH_FILTER	26
+ #define SO_DETACH_FILTER	27
+ #define SO_GET_FILTER		SO_ATTACH_FILTER
++#define SO_ATTACH_BPF		50
+ 
+ #define SO_PEERNAME		28
+ #define SO_TIMESTAMP		29
+diff --git a/include/uapi/linux/bpf.h b/include/uapi/linux/bpf.h
+index d18316f9..a57edb8d 100644
+--- a/include/uapi/linux/bpf.h
++++ b/include/uapi/linux/bpf.h
+@@ -63,93 +63,427 @@ struct bpf_insn {
+ 	__s32	imm;		/* signed immediate constant */
+ };
+ 
+-/* BPF syscall commands */
++/* BPF syscall commands.  MIX1 B1: numbering aligned with Linux 5.10
++ * UAPI so that Android 17 userspace sees stable cmd/map/prog/helper
++ * numbers; unimplemented commands return -EINVAL/-EOPNOTSUPP, they are
++ * NOT silently aliased.  See reports/STAGE4-B1-EROFS-2026-12-26.md.
++ */
+ enum bpf_cmd {
+-	/* create a map with given type and attributes
+-	 * fd = bpf(BPF_MAP_CREATE, union bpf_attr *, u32 size)
+-	 * returns fd or negative error
+-	 * map is deleted when fd is closed
+-	 */
+ 	BPF_MAP_CREATE,
+-
+-	/* lookup key in a given map
+-	 * err = bpf(BPF_MAP_LOOKUP_ELEM, union bpf_attr *attr, u32 size)
+-	 * Using attr->map_fd, attr->key, attr->value
+-	 * returns zero and stores found elem into value
+-	 * or negative error
+-	 */
+ 	BPF_MAP_LOOKUP_ELEM,
+-
+-	/* create or update key/value pair in a given map
+-	 * err = bpf(BPF_MAP_UPDATE_ELEM, union bpf_attr *attr, u32 size)
+-	 * Using attr->map_fd, attr->key, attr->value
+-	 * returns zero or negative error
+-	 */
+ 	BPF_MAP_UPDATE_ELEM,
+-
+-	/* find and delete elem by key in a given map
+-	 * err = bpf(BPF_MAP_DELETE_ELEM, union bpf_attr *attr, u32 size)
+-	 * Using attr->map_fd, attr->key
+-	 * returns zero or negative error
+-	 */
+ 	BPF_MAP_DELETE_ELEM,
+-
+-	/* lookup key in a given map and return next key
+-	 * err = bpf(BPF_MAP_GET_NEXT_KEY, union bpf_attr *attr, u32 size)
+-	 * Using attr->map_fd, attr->key, attr->next_key
+-	 * returns zero and stores next key or negative error
+-	 */
+ 	BPF_MAP_GET_NEXT_KEY,
+-
+-	/* verify and load eBPF program
+-	 * prog_fd = bpf(BPF_PROG_LOAD, union bpf_attr *attr, u32 size)
+-	 * Using attr->prog_type, attr->insns, attr->license
+-	 * returns fd or negative error
+-	 */
+ 	BPF_PROG_LOAD,
++	BPF_OBJ_PIN,
++	BPF_OBJ_GET,
++	BPF_PROG_ATTACH,
++	BPF_PROG_DETACH,
++	BPF_PROG_TEST_RUN,
++	BPF_PROG_GET_NEXT_ID,
++	BPF_MAP_GET_NEXT_ID,
++	BPF_PROG_GET_FD_BY_ID,
++	BPF_MAP_GET_FD_BY_ID,
++	BPF_OBJ_GET_INFO_BY_FD,
++	BPF_PROG_QUERY,
++	BPF_RAW_TRACEPOINT_OPEN,
++	BPF_BTF_LOAD,
++	BPF_BTF_GET_FD_BY_ID,
++	BPF_TASK_FD_QUERY,
++	BPF_MAP_LOOKUP_AND_DELETE_ELEM,
++	BPF_MAP_FREEZE,
++	BPF_BTF_GET_NEXT_ID,
++	BPF_MAP_LOOKUP_BATCH,
++	BPF_MAP_LOOKUP_AND_DELETE_BATCH,
++	BPF_MAP_UPDATE_BATCH,
++	BPF_MAP_DELETE_BATCH,
++	BPF_LINK_CREATE,
++	BPF_LINK_UPDATE,
++	BPF_LINK_GET_FD_BY_ID,
++	BPF_LINK_GET_NEXT_ID,
++	BPF_ENABLE_STATS,
++	BPF_ITER_CREATE,
++	BPF_LINK_DETACH,
++	BPF_PROG_BIND_MAP,
+ };
+ 
+ enum bpf_map_type {
+ 	BPF_MAP_TYPE_UNSPEC,
++	BPF_MAP_TYPE_HASH,
++	BPF_MAP_TYPE_ARRAY,
++	BPF_MAP_TYPE_PROG_ARRAY,
++	BPF_MAP_TYPE_PERF_EVENT_ARRAY,
++	BPF_MAP_TYPE_PERCPU_HASH,
++	BPF_MAP_TYPE_PERCPU_ARRAY,
++	BPF_MAP_TYPE_STACK_TRACE,
++	BPF_MAP_TYPE_CGROUP_ARRAY,
++	BPF_MAP_TYPE_LRU_HASH,
++	BPF_MAP_TYPE_LRU_PERCPU_HASH,
++	BPF_MAP_TYPE_LPM_TRIE,
++	BPF_MAP_TYPE_ARRAY_OF_MAPS,
++	BPF_MAP_TYPE_HASH_OF_MAPS,
++	BPF_MAP_TYPE_DEVMAP,
++	BPF_MAP_TYPE_SOCKMAP,
++	BPF_MAP_TYPE_CPUMAP,
++	BPF_MAP_TYPE_XSKMAP,
++	BPF_MAP_TYPE_SOCKHASH,
++	BPF_MAP_TYPE_CGROUP_STORAGE,
++	BPF_MAP_TYPE_REUSEPORT_SOCKARRAY,
++	BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE,
++	BPF_MAP_TYPE_QUEUE,
++	BPF_MAP_TYPE_STACK,
++	BPF_MAP_TYPE_SK_STORAGE,
++	BPF_MAP_TYPE_DEVMAP_HASH,
++	BPF_MAP_TYPE_STRUCT_OPS,
++	BPF_MAP_TYPE_RINGBUF,
++	BPF_MAP_TYPE_INODE_STORAGE,
+ };
+ 
+ enum bpf_prog_type {
+ 	BPF_PROG_TYPE_UNSPEC,
++	BPF_PROG_TYPE_SOCKET_FILTER,
++	BPF_PROG_TYPE_KPROBE,
++	BPF_PROG_TYPE_SCHED_CLS,
++	BPF_PROG_TYPE_SCHED_ACT,
++	BPF_PROG_TYPE_TRACEPOINT,
++	BPF_PROG_TYPE_XDP,
++	BPF_PROG_TYPE_PERF_EVENT,
++	BPF_PROG_TYPE_CGROUP_SKB,
++	BPF_PROG_TYPE_CGROUP_SOCK,
++	BPF_PROG_TYPE_LWT_IN,
++	BPF_PROG_TYPE_LWT_OUT,
++	BPF_PROG_TYPE_LWT_XMIT,
++	BPF_PROG_TYPE_SOCK_OPS,
++	BPF_PROG_TYPE_SK_SKB,
++	BPF_PROG_TYPE_CGROUP_DEVICE,
++	BPF_PROG_TYPE_SK_MSG,
++	BPF_PROG_TYPE_RAW_TRACEPOINT,
++	BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
++	BPF_PROG_TYPE_LWT_SEG6LOCAL,
++	BPF_PROG_TYPE_LIRC_MODE2,
++	BPF_PROG_TYPE_SK_REUSEPORT,
++	BPF_PROG_TYPE_FLOW_DISSECTOR,
++	BPF_PROG_TYPE_CGROUP_SYSCTL,
++	BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE,
++	BPF_PROG_TYPE_CGROUP_SOCKOPT,
++	BPF_PROG_TYPE_TRACING,
++	BPF_PROG_TYPE_STRUCT_OPS,
++	BPF_PROG_TYPE_EXT,
++	BPF_PROG_TYPE_LSM,
++	BPF_PROG_TYPE_SK_LOOKUP,
++};
++
++enum bpf_attach_type {
++	BPF_CGROUP_INET_INGRESS,
++	BPF_CGROUP_INET_EGRESS,
++	BPF_CGROUP_INET_SOCK_CREATE,
++	BPF_CGROUP_SOCK_OPS,
++	BPF_SK_SKB_STREAM_PARSER,
++	BPF_SK_SKB_STREAM_VERDICT,
++	BPF_CGROUP_DEVICE,
++	BPF_SK_MSG_VERDICT,
++	BPF_CGROUP_INET4_BIND,
++	BPF_CGROUP_INET6_BIND,
++	BPF_CGROUP_INET4_CONNECT,
++	BPF_CGROUP_INET6_CONNECT,
++	BPF_CGROUP_INET4_POST_BIND,
++	BPF_CGROUP_INET6_POST_BIND,
++	BPF_CGROUP_UDP4_SENDMSG,
++	BPF_CGROUP_UDP6_SENDMSG,
++	BPF_LIRC_MODE2,
++	BPF_FLOW_DISSECTOR,
++	BPF_CGROUP_SYSCTL,
++	BPF_CGROUP_UDP4_RECVMSG,
++	BPF_CGROUP_UDP6_RECVMSG,
++	BPF_CGROUP_GETSOCKOPT,
++	BPF_CGROUP_SETSOCKOPT,
++	BPF_TRACE_RAW_TP,
++	BPF_TRACE_FENTRY,
++	BPF_TRACE_FEXIT,
++	BPF_MODIFY_RETURN,
++	BPF_LSM_MAC,
++	BPF_TRACE_ITER,
++	BPF_CGROUP_INET4_GETPEERNAME,
++	BPF_CGROUP_INET6_GETPEERNAME,
++	BPF_CGROUP_INET4_GETSOCKNAME,
++	BPF_CGROUP_INET6_GETSOCKNAME,
++	BPF_XDP_DEVMAP,
++	BPF_CGROUP_INET_SOCK_RELEASE,
++	__MAX_BPF_ATTACH_TYPE
++};
++
++/* flags for BPF_MAP_UPDATE_ELEM */
++enum {
++	BPF_ANY		= 0,
++	BPF_NOEXIST	= 1,
++	BPF_EXIST	= 2,
++	BPF_F_LOCK	= 4,
++};
++
++/* flags for BPF_MAP_CREATE */
++enum {
++	BPF_F_NO_PREALLOC	= (1U << 0),
++	BPF_F_NO_COMMON_LRU	= (1U << 1),
++	BPF_F_NUMA_NODE		= (1U << 2),
++	BPF_F_RDONLY		= (1U << 3),
++	BPF_F_WRONLY		= (1U << 4),
++	BPF_F_STACK_BUILD_ID	= (1U << 5),
++	BPF_F_ZERO_SEED		= (1U << 6),
++	BPF_F_RDONLY_PROG	= (1U << 7),
++	BPF_F_WRONLY_PROG	= (1U << 8),
++	BPF_F_CLONE		= (1U << 9),
++	BPF_F_MMAPABLE		= (1U << 10),
+ };
+ 
++/* flags for BPF_PROG_LOAD */
++enum {
++	BPF_F_STRICT_ALIGNMENT	= (1U << 0),
++	BPF_F_ANY_ALIGNMENT	= (1U << 1),
++	BPF_F_TEST_RND_HI32	= (1U << 2),
++};
++
++/* flags for BPF_OBJ_PIN / BPF_OBJ_GET */
++enum {
++	BPF_F_PATH_FD	= (1U << 0),
++};
++
++/* flags for BPF_PROG_ATTACH */
++enum {
++	BPF_F_ALLOW_OVERRIDE	= (1U << 0),
++	BPF_F_ALLOW_MULTI	= (1U << 1),
++	BPF_F_REPLACE		= (1U << 2),
++};
++
++#define BPF_OBJ_NAME_LEN 16U
++#define BPF_TAG_SIZE 8
++
+ union bpf_attr {
+-	struct { /* anonymous struct used by BPF_MAP_CREATE command */
+-		__u32	map_type;	/* one of enum bpf_map_type */
+-		__u32	key_size;	/* size of key in bytes */
+-		__u32	value_size;	/* size of value in bytes */
+-		__u32	max_entries;	/* max number of entries in a map */
++	struct { /* BPF_MAP_CREATE */
++		__u32	map_type;
++		__u32	key_size;
++		__u32	value_size;
++		__u32	max_entries;
++		__u32	map_flags;
++		__u32	inner_map_fd;
++		__u32	numa_node;
++		char	map_name[BPF_OBJ_NAME_LEN];
++		__u32	map_ifindex;
++		__u32	btf_fd;
++		__u32	btf_key_type_id;
++		__u32	btf_value_type_id;
++		__u32	btf_vmlinux_value_type_id;
+ 	};
+ 
+-	struct { /* anonymous struct used by BPF_MAP_*_ELEM commands */
++	struct { /* BPF_MAP_*_ELEM */
+ 		__u32		map_fd;
+ 		__aligned_u64	key;
+ 		union {
+ 			__aligned_u64 value;
+ 			__aligned_u64 next_key;
+ 		};
++		__u64		flags;
+ 	};
+ 
+-	struct { /* anonymous struct used by BPF_PROG_LOAD command */
+-		__u32		prog_type;	/* one of enum bpf_prog_type */
++	struct { /* BPF_PROG_LOAD */
++		__u32		prog_type;
+ 		__u32		insn_cnt;
+ 		__aligned_u64	insns;
+ 		__aligned_u64	license;
+-		__u32		log_level;	/* verbosity level of verifier */
+-		__u32		log_size;	/* size of user buffer */
+-		__aligned_u64	log_buf;	/* user supplied buffer */
++		__u32		log_level;
++		__u32		log_size;
++		__aligned_u64	log_buf;
++		__u32		kern_version;
++		__u32		prog_flags;
++		char		prog_name[BPF_OBJ_NAME_LEN];
++		__u32		prog_ifindex;
++		__u32		expected_attach_type;
++		__u32		prog_btf_fd;
++		__u32		func_info_rec_size;
++		__aligned_u64	func_info;
++		__u32		func_info_cnt;
++		__u32		line_info_rec_size;
++		__aligned_u64	line_info;
++		__u32		line_info_cnt;
++		__u32		attach_btf_id;
++		__u32		attach_prog_fd;
++	};
++
++	struct { /* BPF_OBJ_PIN / BPF_OBJ_GET */
++		__aligned_u64	pathname;
++		__u32		bpf_fd;
++		__u32		file_flags;
++	};
++
++	struct { /* BPF_PROG_ATTACH / DETACH / QUERY (B1: attach stub) */
++		__u32		target_fd;
++		__u32		attach_bpf_fd;
++		__u32		attach_type;
++		__u32		attach_flags;
++		__u32		replace_bpf_fd;
+ 	};
+ } __attribute__((aligned(8)));
+ 
+-/* integer value in 'imm' field of BPF_CALL instruction selects which helper
+- * function eBPF program intends to call
++/* Helper ids, numbering aligned with Linux 5.10.  B1 implements a
++ * basic subset (map ops + a few generic/skb helpers); the rest have
++ * no prototype registered and the verifier rejects them.
+  */
+ enum bpf_func_id {
+ 	BPF_FUNC_unspec,
++	BPF_FUNC_map_lookup_elem,
++	BPF_FUNC_map_update_elem,
++	BPF_FUNC_map_delete_elem,
++	BPF_FUNC_probe_read,
++	BPF_FUNC_ktime_get_ns,
++	BPF_FUNC_trace_printk,
++	BPF_FUNC_get_prandom_u32,
++	BPF_FUNC_get_smp_processor_id,
++	BPF_FUNC_skb_store_bytes,
++	BPF_FUNC_l3_csum_replace,
++	BPF_FUNC_l4_csum_replace,
++	BPF_FUNC_tail_call,
++	BPF_FUNC_clone_redirect,
++	BPF_FUNC_get_current_pid_tgid,
++	BPF_FUNC_get_current_uid_gid,
++	BPF_FUNC_get_current_comm,
++	BPF_FUNC_get_cgroup_classid,
++	BPF_FUNC_skb_vlan_push,
++	BPF_FUNC_skb_vlan_pop,
++	BPF_FUNC_skb_get_tunnel_key,
++	BPF_FUNC_skb_set_tunnel_key,
++	BPF_FUNC_perf_event_read,
++	BPF_FUNC_redirect,
++	BPF_FUNC_get_route_realm,
++	BPF_FUNC_perf_event_output,
++	BPF_FUNC_skb_load_bytes,
++	BPF_FUNC_get_stackid,
++	BPF_FUNC_csum_diff,
++	BPF_FUNC_skb_get_tunnel_opt,
++	BPF_FUNC_skb_set_tunnel_opt,
++	BPF_FUNC_skb_change_proto,
++	BPF_FUNC_skb_change_type,
++	BPF_FUNC_skb_under_cgroup,
++	BPF_FUNC_get_hash_recalc,
++	BPF_FUNC_get_current_task,
++	BPF_FUNC_probe_write_user,
++	BPF_FUNC_current_task_under_cgroup,
++	BPF_FUNC_skb_change_tail,
++	BPF_FUNC_skb_pull_data,
++	BPF_FUNC_csum_update,
++	BPF_FUNC_set_hash_invalid,
++	BPF_FUNC_get_numa_node_id,
++	BPF_FUNC_skb_change_head,
++	BPF_FUNC_xdp_adjust_head,
++	BPF_FUNC_probe_read_str,
++	BPF_FUNC_get_socket_cookie,
++	BPF_FUNC_get_socket_uid,
++	BPF_FUNC_set_hash,
++	BPF_FUNC_setsockopt,
++	BPF_FUNC_skb_adjust_room,
++	BPF_FUNC_redirect_map,
++	BPF_FUNC_sk_redirect_map,
++	BPF_FUNC_sock_map_update,
++	BPF_FUNC_xdp_adjust_meta,
++	BPF_FUNC_perf_event_read_value,
++	BPF_FUNC_perf_prog_read_value,
++	BPF_FUNC_getsockopt,
++	BPF_FUNC_override_return,
++	BPF_FUNC_sock_ops_cb_flags_set,
++	BPF_FUNC_msg_redirect_map,
++	BPF_FUNC_msg_apply_bytes,
++	BPF_FUNC_msg_cork_bytes,
++	BPF_FUNC_msg_pull_data,
++	BPF_FUNC_bind,
++	BPF_FUNC_xdp_adjust_tail,
++	BPF_FUNC_skb_get_xfrm_state,
++	BPF_FUNC_get_stack,
++	BPF_FUNC_skb_load_bytes_relative,
++	BPF_FUNC_fib_lookup,
++	BPF_FUNC_sock_hash_update,
++	BPF_FUNC_msg_redirect_hash,
++	BPF_FUNC_sk_redirect_hash,
++	BPF_FUNC_lwt_push_encap,
++	BPF_FUNC_lwt_seg6_store_bytes,
++	BPF_FUNC_lwt_seg6_adjust_srh,
++	BPF_FUNC_lwt_seg6_action,
++	BPF_FUNC_rc_repeat,
++	BPF_FUNC_rc_keydown,
++	BPF_FUNC_skb_cgroup_id,
++	BPF_FUNC_get_current_cgroup_id,
++	BPF_FUNC_get_local_storage,
++	BPF_FUNC_sk_select_reuseport,
++	BPF_FUNC_skb_ancestor_cgroup_id,
++	BPF_FUNC_sk_lookup_tcp,
++	BPF_FUNC_sk_lookup_udp,
++	BPF_FUNC_sk_release,
++	BPF_FUNC_map_push_elem,
++	BPF_FUNC_map_pop_elem,
++	BPF_FUNC_map_peek_elem,
++	BPF_FUNC_msg_push_data,
++	BPF_FUNC_msg_pop_data,
++	BPF_FUNC_rc_pointer_rel,
++	BPF_FUNC_spin_lock,
++	BPF_FUNC_spin_unlock,
++	BPF_FUNC_sk_fullsock,
++	BPF_FUNC_tcp_sock,
++	BPF_FUNC_skb_ecn_set_ce,
++	BPF_FUNC_get_listener_sock,
++	BPF_FUNC_skc_lookup_tcp,
++	BPF_FUNC_tcp_check_syncookie,
++	BPF_FUNC_sysctl_get_name,
++	BPF_FUNC_sysctl_get_current_value,
++	BPF_FUNC_sysctl_get_new_value,
++	BPF_FUNC_sysctl_set_new_value,
++	BPF_FUNC_strtol,
++	BPF_FUNC_strtoul,
++	BPF_FUNC_sk_storage_get,
++	BPF_FUNC_sk_storage_delete,
++	BPF_FUNC_send_signal,
++	BPF_FUNC_tcp_gen_syncookie,
++	BPF_FUNC_skb_output,
++	BPF_FUNC_probe_read_user,
++	BPF_FUNC_probe_read_kernel,
++	BPF_FUNC_probe_read_user_str,
++	BPF_FUNC_probe_read_kernel_str,
++	BPF_FUNC_tcp_send_ack,
++	BPF_FUNC_send_signal_thread,
++	BPF_FUNC_jiffies64,
++	BPF_FUNC_read_branch_records,
++	BPF_FUNC_get_ns_current_pid_tgid,
++	BPF_FUNC_xdp_output,
++	BPF_FUNC_get_netns_cookie,
++	BPF_FUNC_get_current_ancestor_cgroup_id,
++	BPF_FUNC_sk_assign,
++	BPF_FUNC_ktime_get_boot_ns,
++	BPF_FUNC_seq_printf,
++	BPF_FUNC_seq_write,
++	BPF_FUNC_sk_cgroup_id,
++	BPF_FUNC_sk_ancestor_cgroup_id,
++	BPF_FUNC_ringbuf_output,
++	BPF_FUNC_ringbuf_reserve,
++	BPF_FUNC_ringbuf_submit,
++	BPF_FUNC_ringbuf_discard,
++	BPF_FUNC_ringbuf_query,
++	BPF_FUNC_csum_level,
++	BPF_FUNC_skc_to_tcp6_sock,
++	BPF_FUNC_skc_to_tcp_sock,
++	BPF_FUNC_skc_to_tcp_timewait_sock,
++	BPF_FUNC_skc_to_tcp_request_sock,
++	BPF_FUNC_skc_to_udp6_sock,
++	BPF_FUNC_get_task_stack,
++	BPF_FUNC_load_hdr_opt,
++	BPF_FUNC_store_hdr_opt,
++	BPF_FUNC_reserve_hdr_opt,
++	BPF_FUNC_inode_storage_get,
++	BPF_FUNC_inode_storage_delete,
++	BPF_FUNC_d_path,
++	BPF_FUNC_copy_from_user,
++	BPF_FUNC_snprintf_btf,
++	BPF_FUNC_seq_printf_btf,
++	BPF_FUNC_skb_cgroup_classid,
++	BPF_FUNC_redirect_neigh,
++	BPF_FUNC_per_cpu_ptr,
++	BPF_FUNC_this_cpu_ptr,
++	BPF_FUNC_redirect_peer,
+ 	__BPF_FUNC_MAX_ID,
+ };
+ 
+diff --git a/kernel/bpf/Makefile b/kernel/bpf/Makefile
+index 0daf7f6a..2c34db8e 100644
+--- a/kernel/bpf/Makefile
++++ b/kernel/bpf/Makefile
+@@ -1,5 +1,5 @@
+ obj-y := core.o
+-obj-$(CONFIG_BPF_SYSCALL) += syscall.o verifier.o
++obj-$(CONFIG_BPF_SYSCALL) += syscall.o verifier.o hashtab.o arraymap.o helpers.o inode.o
+ ifdef CONFIG_TEST_BPF
+ obj-$(CONFIG_BPF_SYSCALL) += test_stub.o
+ endif
+diff --git a/kernel/bpf/arraymap.c b/kernel/bpf/arraymap.c
+new file mode 100644
+index 00000000..60bdbec1
+--- /dev/null
++++ b/kernel/bpf/arraymap.c
+@@ -0,0 +1,263 @@
++/*
++ * Array / percpu-array maps for the MIX1 B1 batch.
++ * Key is a u32 index (key_size must be 4, as upstream).  Elements are
++ * preallocated and zero-initialised; delete is -EINVAL (upstream
++ * array semantics).  Percpu variant: one slot per CPU per index,
++ * program side sees this CPU's slot, userspace sees all slots.
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#include <linux/bpf.h>
++#include <linux/err.h>
++#include <linux/percpu.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/mm.h>
++
++struct bpf_array {
++	struct bpf_map map;
++	bool percpu;
++	/* plain: max_entries * round_up(value_size,8) bytes
++	 * percpu: array of max_entries percpu pointers
++	 */
++	void *elems;
++};
++
++static u32 array_index(struct bpf_map *map, void *key, bool *ok)
++{
++	u32 idx = *(u32 *)key;
++
++	*ok = idx < map->max_entries;
++	return idx;
++}
++
++static void *array_elem_ptr(struct bpf_array *arr, u32 idx)
++{
++	if (arr->percpu) {
++		void __percpu **ptrs = arr->elems;
++
++		return this_cpu_ptr(ptrs[idx]);
++	}
++	return arr->elems + (size_t)idx * round_up(arr->map.value_size, 8);
++}
++
++static void *array_map_lookup_elem(struct bpf_map *map, void *key)
++{
++	struct bpf_array *arr = container_of(map, struct bpf_array, map);
++	bool ok;
++	u32 idx = array_index(map, key, &ok);
++
++	if (!ok)
++		return NULL;
++	return array_elem_ptr(arr, idx);
++}
++
++static int array_map_update_elem(struct bpf_map *map, void *key, void *value,
++				 u64 flags)
++{
++	struct bpf_array *arr = container_of(map, struct bpf_array, map);
++	bool ok;
++	u32 idx = array_index(map, key, &ok);
++
++	if (flags > BPF_EXIST)
++		return -EINVAL;
++	if (!ok)
++		return -E2BIG;
++	/* array elements always exist */
++	if (flags == BPF_NOEXIST)
++		return -EEXIST;
++	memcpy(array_elem_ptr(arr, idx), value, map->value_size);
++	return 0;
++}
++
++static int array_map_lookup_elem_user(struct bpf_map *map, void *key,
++				      void *value)
++{
++	struct bpf_array *arr = container_of(map, struct bpf_array, map);
++	bool ok;
++	u32 idx = array_index(map, key, &ok);
++	int cpu;
++
++	if (!ok)
++		return -ENOENT;
++	if (!arr->percpu) {
++		memcpy(value, array_elem_ptr(arr, idx), map->value_size);
++		return 0;
++	}
++	for_each_possible_cpu(cpu) {
++		void __percpu **ptrs = arr->elems;
++
++		memcpy(value + cpu * round_up(map->value_size, 8),
++		       per_cpu_ptr(ptrs[idx], cpu), map->value_size);
++	}
++	return 0;
++}
++
++static int array_map_update_elem_user(struct bpf_map *map, void *key,
++				      void *value, u64 flags)
++{
++	struct bpf_array *arr = container_of(map, struct bpf_array, map);
++	bool ok;
++	u32 idx = array_index(map, key, &ok);
++	int cpu;
++
++	if (!arr->percpu)
++		return array_map_update_elem(map, key, value, flags);
++	if (flags > BPF_EXIST)
++		return -EINVAL;
++	if (!ok)
++		return -E2BIG;
++	if (flags == BPF_NOEXIST)
++		return -EEXIST;
++	for_each_possible_cpu(cpu) {
++		void __percpu **ptrs = arr->elems;
++
++		memcpy(per_cpu_ptr(ptrs[idx], cpu),
++		       value + cpu * round_up(map->value_size, 8),
++		       map->value_size);
++	}
++	return 0;
++}
++
++static int array_map_delete_elem(struct bpf_map *map, void *key, u64 flags)
++{
++	return -EINVAL;
++}
++
++static int array_map_get_next_key(struct bpf_map *map, void *key,
++				  void *next_key)
++{
++	u32 idx = *(u32 *)key;
++
++	/* upstream: next index, wrapping unknown keys to 0 via the
++	 * syscall layer passing a zeroed key first; here an index at
++	 * or past the end after a valid walk ends iteration.
++	 */
++	if (idx >= map->max_entries) {
++		*(u32 *)next_key = 0;
++		return map->max_entries ? 0 : -ENOENT;
++	}
++	if (idx + 1 >= map->max_entries)
++		return -ENOENT;
++	*(u32 *)next_key = idx + 1;
++	return 0;
++}
++
++static struct bpf_map *array_map_alloc_common(union bpf_attr *attr,
++					      bool percpu)
++{
++	struct bpf_array *arr;
++	int err;
++	u32 i;
++
++	if (attr->key_size != sizeof(u32) || attr->value_size == 0 ||
++	    attr->max_entries == 0)
++		return ERR_PTR(-EINVAL);
++	if (attr->map_flags & ~(BPF_F_NO_PREALLOC | BPF_F_ZERO_SEED))
++		return ERR_PTR(-EINVAL);
++
++	arr = kzalloc(sizeof(*arr), GFP_USER);
++	if (!arr)
++		return ERR_PTR(-ENOMEM);
++	err = bpf_map_init_from_attr(&arr->map, attr);
++	if (err) {
++		kfree(arr);
++		return ERR_PTR(err);
++	}
++	arr->percpu = percpu;
++	if (percpu) {
++		void __percpu **ptrs;
++
++		ptrs = kcalloc(attr->max_entries, sizeof(void *), GFP_USER);
++		if (!ptrs) {
++			kfree(arr);
++			return ERR_PTR(-ENOMEM);
++		}
++		arr->elems = ptrs;
++		for (i = 0; i < attr->max_entries; i++) {
++			ptrs[i] = __alloc_percpu(attr->value_size, 8);
++			if (!ptrs[i]) {
++				while (i--)
++					free_percpu(ptrs[i]);
++				kfree(ptrs);
++				kfree(arr);
++				return ERR_PTR(-ENOMEM);
++			}
++		}
++	} else {
++		arr->elems = vzalloc((size_t)attr->max_entries *
++				      round_up(attr->value_size, 8));
++		if (!arr->elems) {
++			kfree(arr);
++			return ERR_PTR(-ENOMEM);
++		}
++	}
++	return &arr->map;
++}
++
++static struct bpf_map *array_map_alloc(union bpf_attr *attr)
++{
++	return array_map_alloc_common(attr, false);
++}
++
++static struct bpf_map *array_percpu_map_alloc(union bpf_attr *attr)
++{
++	return array_map_alloc_common(attr, true);
++}
++
++static void array_map_free(struct bpf_map *map)
++{
++	struct bpf_array *arr = container_of(map, struct bpf_array, map);
++	u32 i;
++
++	if (arr->percpu) {
++		void __percpu **ptrs = arr->elems;
++
++		for (i = 0; i < map->max_entries; i++)
++			free_percpu(ptrs[i]);
++		kfree(ptrs);
++	} else {
++		kvfree(arr->elems);
++	}
++	kfree(arr);
++}
++
++static struct bpf_map_ops array_map_ops = {
++	.map_alloc = array_map_alloc,
++	.map_free = array_map_free,
++	.map_get_next_key = array_map_get_next_key,
++	.map_lookup_elem = array_map_lookup_elem,
++	.map_update_elem = array_map_update_elem,
++	.map_delete_elem = array_map_delete_elem,
++	.map_lookup_elem_user = array_map_lookup_elem_user,
++	.map_update_elem_user = array_map_update_elem_user,
++};
++
++static struct bpf_map_ops array_percpu_map_ops = {
++	.map_alloc = array_percpu_map_alloc,
++	.map_free = array_map_free,
++	.map_get_next_key = array_map_get_next_key,
++	.map_lookup_elem = array_map_lookup_elem,
++	.map_update_elem = array_map_update_elem,
++	.map_delete_elem = array_map_delete_elem,
++	.map_lookup_elem_user = array_map_lookup_elem_user,
++	.map_update_elem_user = array_map_update_elem_user,
++};
++
++static struct bpf_map_type_list array_tl = {
++	.ops = &array_map_ops,
++	.type = BPF_MAP_TYPE_ARRAY,
++};
++
++static struct bpf_map_type_list array_percpu_tl = {
++	.ops = &array_percpu_map_ops,
++	.type = BPF_MAP_TYPE_PERCPU_ARRAY,
++};
++
++static int __init array_register(void)
++{
++	bpf_register_map_type(&array_tl);
++	bpf_register_map_type(&array_percpu_tl);
++	return 0;
++}
++late_initcall(array_register);
+diff --git a/kernel/bpf/hashtab.c b/kernel/bpf/hashtab.c
+new file mode 100644
+index 00000000..835143cd
+--- /dev/null
++++ b/kernel/bpf/hashtab.c
+@@ -0,0 +1,445 @@
++/*
++ * Hash / percpu-hash maps for the MIX1 B1 batch.
++ *
++ * This is a deliberately small, self-contained implementation for the
++ * 3.18 downstream tree, whose BPF skeleton shipped with no map types
++ * at all (UAPI enum had only UNSPEC).  It is not a port of the modern
++ * upstream hashtab (prealloc/LRU/lockless lookup); B2+ may replace it
++ * when the verifier/JIT are swapped.  Semantics kept UAPI-faithful:
++ *  - BPF_ANY / BPF_NOEXIST / BPF_EXIST on update
++ *  - max_entries bound, -E2BIG when full and inserting a new key
++ *  - get_next_key iteration (key == NULL-ish zero key handling is the
++ *    syscall layer's job; here an absent key yields the first entry,
++ *    matching upstream behaviour for a non-existent key)
++ *  - percpu values: program side sees this CPU's slot, userspace
++ *    sees nr_cpu_ids slots each rounded up to 8 bytes.
++ *
++ * Concurrency: a single spinlock per map plus RCU-free lookup under
++ * the lock would not be callable from program context safely if the
++ * lock is contended in softirq vs process context, so all locking is
++ * spin_lock_irqsave().  Lookup returns a pointer into the entry;
++ * callers (syscall layer / programs) run under rcu_read_lock() in
++ * this tree, and deletion defers freeing via call_rcu().
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#include <linux/bpf.h>
++#include <linux/err.h>
++#include <linux/jhash.h>
++#include <linux/list.h>
++#include <linux/percpu.h>
++#include <linux/rcupdate.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++struct htab_elem {
++	struct hlist_node hash_node;
++	struct rcu_head rcu;
++	u32 hash;
++	void __percpu *pcpu_to_free; /* set on delete, freed in RCU cb */
++	/* key followed by value (or percpu pointer slot) */
++	char data[0];
++};
++
++struct bpf_htab {
++	struct bpf_map map;
++	struct hlist_head *buckets;
++	u32 n_buckets;
++	u32 count;
++	spinlock_t lock;
++	bool percpu;
++};
++
++static void *htab_key(struct htab_elem *e)
++{
++	return e->data;
++}
++
++static void *htab_value(struct bpf_htab *htab, struct htab_elem *e)
++{
++	return e->data + round_up(htab->map.key_size, 8);
++}
++
++static void __percpu *htab_pcpu_value(struct bpf_htab *htab,
++				      struct htab_elem *e)
++{
++	return *(void __percpu **)htab_value(htab, e);
++}
++
++static struct htab_elem *htab_lookup_elem_raw(struct bpf_htab *htab,
++					      void *key, u32 hash)
++{
++	struct hlist_head *head = &htab->buckets[hash & (htab->n_buckets - 1)];
++	struct htab_elem *e;
++
++	hlist_for_each_entry_rcu(e, head, hash_node) {
++		if (e->hash == hash &&
++		    !memcmp(htab_key(e), key, htab->map.key_size))
++			return e;
++	}
++	return NULL;
++}
++
++static void *htab_map_lookup_elem(struct bpf_map *map, void *key)
++{
++	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
++	u32 hash = jhash(key, map->key_size, 0);
++	struct htab_elem *e;
++
++	e = htab_lookup_elem_raw(htab, key, hash);
++	if (!e)
++		return NULL;
++	if (htab->percpu)
++		return this_cpu_ptr(htab_pcpu_value(htab, e));
++	return htab_value(htab, e);
++}
++
++static void htab_elem_free_rcu(struct rcu_head *rcu)
++{
++	struct htab_elem *e = container_of(rcu, struct htab_elem, rcu);
++
++	if (e->pcpu_to_free)
++		free_percpu(e->pcpu_to_free);
++	kfree(e);
++}
++
++static int htab_map_update_elem(struct bpf_map *map, void *key, void *value,
++				u64 flags)
++{
++	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
++	u32 hash = jhash(key, map->key_size, 0);
++	struct htab_elem *e, *new_e = NULL;
++	unsigned long irq_flags;
++	int err = 0;
++
++	if (flags > BPF_EXIST)
++		return -EINVAL;
++
++	if (!htab->percpu) {
++		new_e = kmalloc(sizeof(*new_e) +
++				round_up(map->key_size, 8) + map->value_size,
++				GFP_ATOMIC);
++		if (!new_e)
++			return -ENOMEM;
++		memcpy(htab_key(new_e), key, map->key_size);
++		memcpy(htab_value(htab, new_e), value, map->value_size);
++		new_e->hash = hash;
++	}
++
++	spin_lock_irqsave(&htab->lock, irq_flags);
++	e = htab_lookup_elem_raw(htab, key, hash);
++	if (e) {
++		if (flags == BPF_NOEXIST) {
++			err = -EEXIST;
++		} else if (htab->percpu) {
++			/* value is this CPU's slot (program side) or
++			 * handled by the _user variant; here copy one
++			 * slot for the current CPU.
++			 */
++			memcpy(this_cpu_ptr(htab_pcpu_value(htab, e)),
++			       value, map->value_size);
++		} else {
++			memcpy(htab_value(htab, e), value, map->value_size);
++		}
++		spin_unlock_irqrestore(&htab->lock, irq_flags);
++		kfree(new_e);
++		return err;
++	}
++	if (flags == BPF_EXIST) {
++		spin_unlock_irqrestore(&htab->lock, irq_flags);
++		kfree(new_e);
++		return -ENOENT;
++	}
++	if (htab->count >= map->max_entries) {
++		spin_unlock_irqrestore(&htab->lock, irq_flags);
++		kfree(new_e);
++		return -E2BIG;
++	}
++	if (htab->percpu) {
++		void __percpu *pcpu;
++
++		spin_unlock_irqrestore(&htab->lock, irq_flags);
++		pcpu = __alloc_percpu(map->value_size, 8);
++		if (!pcpu)
++			return -ENOMEM;
++		memcpy(this_cpu_ptr(pcpu), value, map->value_size);
++		new_e = kmalloc(sizeof(*new_e) +
++				round_up(map->key_size, 8) + sizeof(void *),
++				GFP_KERNEL);
++		if (!new_e) {
++			free_percpu(pcpu);
++			return -ENOMEM;
++		}
++		memcpy(htab_key(new_e), key, map->key_size);
++		*(void __percpu **)htab_value(htab, new_e) = pcpu;
++		new_e->hash = hash;
++		spin_lock_irqsave(&htab->lock, irq_flags);
++		e = htab_lookup_elem_raw(htab, key, hash);
++		if (e) { /* raced: update existing, drop ours */
++			memcpy(this_cpu_ptr(htab_pcpu_value(htab, e)),
++			       value, map->value_size);
++			spin_unlock_irqrestore(&htab->lock, irq_flags);
++			free_percpu(pcpu);
++			kfree(new_e);
++			return 0;
++		}
++		if (htab->count >= map->max_entries) {
++			spin_unlock_irqrestore(&htab->lock, irq_flags);
++			free_percpu(pcpu);
++			kfree(new_e);
++			return -E2BIG;
++		}
++	}
++	hlist_add_head_rcu(&new_e->hash_node,
++			   &htab->buckets[hash & (htab->n_buckets - 1)]);
++	htab->count++;
++	spin_unlock_irqrestore(&htab->lock, irq_flags);
++	return 0;
++}
++
++static int htab_map_update_elem_user(struct bpf_map *map, void *key,
++				     void *value, u64 flags)
++{
++	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
++	u32 hash = jhash(key, map->key_size, 0);
++	struct htab_elem *e;
++	unsigned long irq_flags;
++	int cpu;
++
++	if (!htab->percpu)
++		return htab_map_update_elem(map, key, value, flags);
++
++	/* ensure the entry exists first (creates zeroed percpu slots) */
++	spin_lock_irqsave(&htab->lock, irq_flags);
++	e = htab_lookup_elem_raw(htab, key, hash);
++	spin_unlock_irqrestore(&htab->lock, irq_flags);
++	if (!e) {
++		char *zero = kzalloc(map->value_size, GFP_KERNEL);
++		int err;
++
++		if (!zero)
++			return -ENOMEM;
++		err = htab_map_update_elem(map, key, zero,
++					   flags == BPF_EXIST ?
++					   BPF_EXIST : BPF_NOEXIST);
++		kfree(zero);
++		if (err)
++			return err;
++		spin_lock_irqsave(&htab->lock, irq_flags);
++		e = htab_lookup_elem_raw(htab, key, hash);
++		spin_unlock_irqrestore(&htab->lock, irq_flags);
++		if (!e)
++			return -ENOENT;
++	} else if (flags == BPF_NOEXIST) {
++		return -EEXIST;
++	}
++	for_each_possible_cpu(cpu) {
++		memcpy(per_cpu_ptr(htab_pcpu_value(htab, e), cpu),
++		       value + cpu * round_up(map->value_size, 8),
++		       map->value_size);
++	}
++	return 0;
++}
++
++static int htab_map_lookup_elem_user(struct bpf_map *map, void *key,
++				     void *value)
++{
++	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
++	u32 hash = jhash(key, map->key_size, 0);
++	struct htab_elem *e;
++	int cpu;
++
++	e = htab_lookup_elem_raw(htab, key, hash);
++	if (!e)
++		return -ENOENT;
++	if (!htab->percpu) {
++		memcpy(value, htab_value(htab, e), map->value_size);
++		return 0;
++	}
++	for_each_possible_cpu(cpu) {
++		memcpy(value + cpu * round_up(map->value_size, 8),
++		       per_cpu_ptr(htab_pcpu_value(htab, e), cpu),
++		       map->value_size);
++	}
++	return 0;
++}
++
++static int htab_map_delete_elem(struct bpf_map *map, void *key, u64 flags)
++{
++	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
++	u32 hash = jhash(key, map->key_size, 0);
++	struct htab_elem *e;
++	unsigned long irq_flags;
++	void __percpu *pcpu = NULL;
++
++	spin_lock_irqsave(&htab->lock, irq_flags);
++	e = htab_lookup_elem_raw(htab, key, hash);
++	if (!e) {
++		spin_unlock_irqrestore(&htab->lock, irq_flags);
++		return -ENOENT;
++	}
++	hlist_del_rcu(&e->hash_node);
++	htab->count--;
++	if (htab->percpu)
++		pcpu = htab_pcpu_value(htab, e);
++	spin_unlock_irqrestore(&htab->lock, irq_flags);
++
++	/* percpu storage may still be referenced by a program running
++	 * under rcu_read_lock(); free it from the RCU callback.
++	 */
++	e->pcpu_to_free = pcpu;
++	call_rcu(&e->rcu, htab_elem_free_rcu);
++	return 0;
++}
++
++static int htab_map_get_next_key(struct bpf_map *map, void *key,
++				 void *next_key)
++{
++	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
++	u32 hash = jhash(key, map->key_size, 0);
++	struct htab_elem *e, *next = NULL;
++	u32 bucket;
++	bool found = false;
++
++	/* find key, then the following element in bucket order */
++	for (bucket = 0; bucket < htab->n_buckets && !next; bucket++) {
++		hlist_for_each_entry_rcu(e, &htab->buckets[bucket],
++					 hash_node) {
++			if (!found) {
++				if (e->hash == hash &&
++				    !memcmp(htab_key(e), key,
++					    map->key_size))
++					found = true;
++				continue;
++			}
++			next = e;
++			break;
++		}
++	}
++	if (!found) {
++		/* key not present: return first element (upstream
++		 * semantics for get_next_key with unknown key)
++		 */
++		for (bucket = 0; bucket < htab->n_buckets && !next;
++		     bucket++) {
++			hlist_for_each_entry_rcu(e, &htab->buckets[bucket],
++						 hash_node) {
++				next = e;
++				break;
++			}
++		}
++	}
++	if (!next)
++		return -ENOENT;
++	memcpy(next_key, htab_key(next), map->key_size);
++	return 0;
++}
++
++static struct bpf_map *htab_map_alloc_common(union bpf_attr *attr,
++					     bool percpu)
++{
++	struct bpf_htab *htab;
++	u32 n_buckets;
++	int err;
++
++	if (attr->key_size == 0 || attr->value_size == 0 ||
++	    attr->max_entries == 0)
++		return ERR_PTR(-EINVAL);
++	if (attr->map_flags & ~(BPF_F_NO_PREALLOC | BPF_F_ZERO_SEED))
++		return ERR_PTR(-EINVAL);
++
++	htab = kzalloc(sizeof(*htab), GFP_USER);
++	if (!htab)
++		return ERR_PTR(-ENOMEM);
++	err = bpf_map_init_from_attr(&htab->map, attr);
++	if (err) {
++		kfree(htab);
++		return ERR_PTR(err);
++	}
++	htab->percpu = percpu;
++	n_buckets = roundup_pow_of_two(attr->max_entries);
++	if (n_buckets < 16)
++		n_buckets = 16;
++	if (n_buckets > (1U << 20))
++		n_buckets = 1U << 20;
++	htab->buckets = kcalloc(n_buckets, sizeof(struct hlist_head),
++				GFP_USER);
++	if (!htab->buckets) {
++		kfree(htab);
++		return ERR_PTR(-ENOMEM);
++	}
++	htab->n_buckets = n_buckets;
++	spin_lock_init(&htab->lock);
++	return &htab->map;
++}
++
++static struct bpf_map *htab_map_alloc(union bpf_attr *attr)
++{
++	return htab_map_alloc_common(attr, false);
++}
++
++static struct bpf_map *htab_percpu_map_alloc(union bpf_attr *attr)
++{
++	return htab_map_alloc_common(attr, true);
++}
++
++static void htab_map_free(struct bpf_map *map)
++{
++	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
++	struct htab_elem *e;
++	struct hlist_node *tmp;
++	u32 bucket;
++
++	/* map_free runs from workqueue (process context) */
++	synchronize_rcu();
++	for (bucket = 0; bucket < htab->n_buckets; bucket++) {
++		hlist_for_each_entry_safe(e, tmp, &htab->buckets[bucket],
++					  hash_node) {
++			if (htab->percpu)
++				free_percpu(htab_pcpu_value(htab, e));
++			kfree(e);
++		}
++	}
++	kfree(htab->buckets);
++	kfree(htab);
++}
++
++static struct bpf_map_ops htab_map_ops = {
++	.map_alloc = htab_map_alloc,
++	.map_free = htab_map_free,
++	.map_get_next_key = htab_map_get_next_key,
++	.map_lookup_elem = htab_map_lookup_elem,
++	.map_update_elem = htab_map_update_elem,
++	.map_delete_elem = htab_map_delete_elem,
++	.map_lookup_elem_user = htab_map_lookup_elem_user,
++	.map_update_elem_user = htab_map_update_elem_user,
++};
++
++static struct bpf_map_ops htab_percpu_map_ops = {
++	.map_alloc = htab_percpu_map_alloc,
++	.map_free = htab_map_free,
++	.map_get_next_key = htab_map_get_next_key,
++	.map_lookup_elem = htab_map_lookup_elem,
++	.map_update_elem = htab_map_update_elem,
++	.map_delete_elem = htab_map_delete_elem,
++	.map_lookup_elem_user = htab_map_lookup_elem_user,
++	.map_update_elem_user = htab_map_update_elem_user,
++};
++
++static struct bpf_map_type_list htab_tl = {
++	.ops = &htab_map_ops,
++	.type = BPF_MAP_TYPE_HASH,
++};
++
++static struct bpf_map_type_list htab_percpu_tl = {
++	.ops = &htab_percpu_map_ops,
++	.type = BPF_MAP_TYPE_PERCPU_HASH,
++};
++
++static int __init htab_register(void)
++{
++	bpf_register_map_type(&htab_tl);
++	bpf_register_map_type(&htab_percpu_tl);
++	return 0;
++}
++late_initcall(htab_register);
+diff --git a/kernel/bpf/helpers.c b/kernel/bpf/helpers.c
+new file mode 100644
+index 00000000..50f6d9ca
+--- /dev/null
++++ b/kernel/bpf/helpers.c
+@@ -0,0 +1,230 @@
++/*
++ * Basic BPF helpers for the MIX1 B1 batch: map ops plus a small set
++ * of generic / skb helpers usable by socket_filter and cgroup_skb
++ * programs.  Helper ids follow the 5.10 UAPI numbering; helpers not
++ * listed here have no prototype and the verifier rejects programs
++ * calling them (that is the B2-B4 work, not a silent stub).
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#include <linux/bpf.h>
++#include <linux/cred.h>
++#include <linux/filter.h>
++#include <linux/random.h>
++#include <linux/sched.h>
++#include <linux/skbuff.h>
++#include <linux/timekeeping.h>
++#include <linux/uidgid.h>
++#include <net/sock.h>
++
++static u64 bpf_map_lookup_elem_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	struct bpf_map *map = (struct bpf_map *)(unsigned long)r1;
++
++	return (unsigned long)map->ops->map_lookup_elem(map,
++					(void *)(unsigned long)r2);
++}
++
++static const struct bpf_func_proto bpf_map_lookup_elem_proto = {
++	.func = bpf_map_lookup_elem_helper,
++	.gpl_only = false,
++	.ret_type = RET_PTR_TO_MAP_VALUE_OR_NULL,
++	.arg1_type = ARG_CONST_MAP_PTR,
++	.arg2_type = ARG_PTR_TO_MAP_KEY,
++};
++
++static u64 bpf_map_update_elem_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	struct bpf_map *map = (struct bpf_map *)(unsigned long)r1;
++
++	return map->ops->map_update_elem(map, (void *)(unsigned long)r2,
++					 (void *)(unsigned long)r3, r4);
++}
++
++static const struct bpf_func_proto bpf_map_update_elem_proto = {
++	.func = bpf_map_update_elem_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++	.arg1_type = ARG_CONST_MAP_PTR,
++	.arg2_type = ARG_PTR_TO_MAP_KEY,
++	.arg3_type = ARG_PTR_TO_MAP_VALUE,
++	.arg4_type = ARG_ANYTHING,
++};
++
++static u64 bpf_map_delete_elem_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	struct bpf_map *map = (struct bpf_map *)(unsigned long)r1;
++
++	return map->ops->map_delete_elem(map, (void *)(unsigned long)r2, 0);
++}
++
++static const struct bpf_func_proto bpf_map_delete_elem_proto = {
++	.func = bpf_map_delete_elem_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++	.arg1_type = ARG_CONST_MAP_PTR,
++	.arg2_type = ARG_PTR_TO_MAP_KEY,
++};
++
++static u64 bpf_ktime_get_ns_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	return ktime_get_ns();
++}
++
++static const struct bpf_func_proto bpf_ktime_get_ns_proto = {
++	.func = bpf_ktime_get_ns_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++};
++
++static u64 bpf_get_prandom_u32_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	return prandom_u32();
++}
++
++static const struct bpf_func_proto bpf_get_prandom_u32_proto = {
++	.func = bpf_get_prandom_u32_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++};
++
++static u64 bpf_get_smp_processor_id_helper(u64 r1, u64 r2, u64 r3, u64 r4,
++					   u64 r5)
++{
++	return raw_smp_processor_id();
++}
++
++static const struct bpf_func_proto bpf_get_smp_processor_id_proto = {
++	.func = bpf_get_smp_processor_id_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++};
++
++static u64 bpf_get_current_pid_tgid_helper(u64 r1, u64 r2, u64 r3, u64 r4,
++					   u64 r5)
++{
++	struct task_struct *task = current;
++
++	return ((u64)task->tgid << 32) | task->pid;
++}
++
++static const struct bpf_func_proto bpf_get_current_pid_tgid_proto = {
++	.func = bpf_get_current_pid_tgid_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++};
++
++static u64 bpf_get_current_uid_gid_helper(u64 r1, u64 r2, u64 r3, u64 r4,
++					  u64 r5)
++{
++	kuid_t uid = current_uid();
++	kgid_t gid = current_gid();
++
++	return ((u64)from_kgid_munged(current_user_ns(), gid) << 32) |
++		from_kuid_munged(current_user_ns(), uid);
++}
++
++static const struct bpf_func_proto bpf_get_current_uid_gid_proto = {
++	.func = bpf_get_current_uid_gid_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++};
++
++static u64 bpf_get_current_comm_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	char *buf = (char *)(unsigned long)r1;
++	u32 size = r2;
++	int ret;
++
++	if (size == 0)
++		return -EINVAL;
++	ret = strlcpy(buf, current->comm, size);
++	if (ret >= size)
++		return -ENAMETOOLONG;
++	return 0;
++}
++
++static const struct bpf_func_proto bpf_get_current_comm_proto = {
++	.func = bpf_get_current_comm_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++	.arg1_type = ARG_PTR_TO_STACK,
++	.arg2_type = ARG_CONST_STACK_SIZE,
++};
++
++static u64 bpf_skb_load_bytes_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	struct sk_buff *skb = (struct sk_buff *)(unsigned long)r1;
++
++	return skb_copy_bits(skb, r2, (void *)(unsigned long)r3, r4);
++}
++
++static const struct bpf_func_proto bpf_skb_load_bytes_proto = {
++	.func = bpf_skb_load_bytes_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++	.arg1_type = ARG_PTR_TO_CTX,
++	.arg2_type = ARG_ANYTHING,
++	.arg3_type = ARG_PTR_TO_STACK,
++	.arg4_type = ARG_CONST_STACK_SIZE,
++};
++
++static u64 bpf_get_socket_uid_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	struct sk_buff *skb = (struct sk_buff *)(unsigned long)r1;
++	struct sock *sk = skb->sk;
++
++	if (!sk)
++		return (u32)-1;
++	return from_kuid_munged(current_user_ns(), sock_i_uid(sk));
++}
++
++static const struct bpf_func_proto bpf_get_socket_uid_proto = {
++	.func = bpf_get_socket_uid_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++	.arg1_type = ARG_PTR_TO_CTX,
++};
++
++static u64 bpf_jiffies64_helper(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
++{
++	return get_jiffies_64();
++}
++
++static const struct bpf_func_proto bpf_jiffies64_proto = {
++	.func = bpf_jiffies64_helper,
++	.gpl_only = false,
++	.ret_type = RET_INTEGER,
++};
++
++const struct bpf_func_proto *bpf_base_func_proto(enum bpf_func_id func_id)
++{
++	switch (func_id) {
++	case BPF_FUNC_map_lookup_elem:
++		return &bpf_map_lookup_elem_proto;
++	case BPF_FUNC_map_update_elem:
++		return &bpf_map_update_elem_proto;
++	case BPF_FUNC_map_delete_elem:
++		return &bpf_map_delete_elem_proto;
++	case BPF_FUNC_ktime_get_ns:
++		return &bpf_ktime_get_ns_proto;
++	case BPF_FUNC_get_prandom_u32:
++		return &bpf_get_prandom_u32_proto;
++	case BPF_FUNC_get_smp_processor_id:
++		return &bpf_get_smp_processor_id_proto;
++	case BPF_FUNC_get_current_pid_tgid:
++		return &bpf_get_current_pid_tgid_proto;
++	case BPF_FUNC_get_current_uid_gid:
++		return &bpf_get_current_uid_gid_proto;
++	case BPF_FUNC_get_current_comm:
++		return &bpf_get_current_comm_proto;
++	case BPF_FUNC_skb_load_bytes:
++		return &bpf_skb_load_bytes_proto;
++	case BPF_FUNC_get_socket_uid:
++		return &bpf_get_socket_uid_proto;
++	case BPF_FUNC_jiffies64:
++		return &bpf_jiffies64_proto;
++	default:
++		return NULL;
++	}
++}
+diff --git a/kernel/bpf/inode.c b/kernel/bpf/inode.c
+new file mode 100644
+index 00000000..3e852d3b
+--- /dev/null
++++ b/kernel/bpf/inode.c
+@@ -0,0 +1,335 @@
++/*
++ * bpffs + BPF_OBJ_PIN / BPF_OBJ_GET for the MIX1 B1 batch.
++ *
++ * Minimal ramfs-style filesystem named "bpf" (magic 0xcafe4a11, as
++ * upstream) so Android init can mount it at /sys/fs/bpf and pin maps
++ * and programs.  Pinned objects hold one extra reference; unlink
++ * drops it.  Directories can be created with mkdir for the usual
++ * /sys/fs/bpf/<subsystem> layout.  This is not the full upstream
++ * inode.c (no xattr/uid/gid mount options, no prog/map info files);
++ * those belong to later batches.
++ *
++ * SPDX-License-Identifier: GPL-2.0
++ */
++#include <linux/bpf.h>
++#include <linux/err.h>
++#include <linux/file.h>
++#include <linux/filter.h>
++#include <linux/fs.h>
++#include <linux/magic.h>
++#include <linux/mount.h>
++#include <linux/namei.h>
++#include <linux/path.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#ifndef BPF_FS_MAGIC
++#define BPF_FS_MAGIC 0xcafe4a11
++#endif
++
++enum bpf_obj_type {
++	BPF_OBJ_MAP,
++	BPF_OBJ_PROG,
++};
++
++struct bpf_obj {
++	enum bpf_obj_type type;
++	union {
++		struct bpf_map *map;
++		struct bpf_prog *prog;
++	};
++};
++
++static const struct inode_operations bpf_dir_iops;
++static const struct super_operations bpf_super_ops;
++
++static struct inode *bpf_get_inode(struct super_block *sb,
++				   const struct inode *dir, umode_t mode)
++{
++	struct inode *inode = new_inode(sb);
++
++	if (!inode)
++		return NULL;
++	inode->i_ino = get_next_ino();
++	inode_init_owner(inode, dir, mode);
++	inode->i_atime = inode->i_mtime = inode->i_ctime = CURRENT_TIME;
++	if (S_ISDIR(mode)) {
++		inode->i_op = &bpf_dir_iops;
++		inode->i_fop = &simple_dir_operations;
++		inc_nlink(inode);
++	}
++	return inode;
++}
++
++static int bpf_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
++{
++	struct inode *inode = bpf_get_inode(dir->i_sb, dir, mode | S_IFDIR);
++
++	if (!inode)
++		return -ENOSPC;
++	d_instantiate(dentry, inode);
++	dget(dentry);
++	inc_nlink(dir);
++	dir->i_mtime = dir->i_ctime = CURRENT_TIME;
++	return 0;
++}
++
++static int bpf_unlink(struct inode *dir, struct dentry *dentry)
++{
++	struct inode *inode = dentry->d_inode;
++	struct bpf_obj *obj = inode ? inode->i_private : NULL;
++	int ret;
++
++	ret = simple_unlink(dir, dentry);
++	if (ret)
++		return ret;
++	if (obj) {
++		inode->i_private = NULL;
++		if (obj->type == BPF_OBJ_MAP)
++			bpf_map_put(obj->map);
++		else
++			bpf_prog_put(obj->prog);
++		kfree(obj);
++	}
++	return 0;
++}
++
++static int bpf_rmdir(struct inode *dir, struct dentry *dentry)
++{
++	int ret = simple_rmdir(dir, dentry);
++
++	if (!ret)
++		drop_nlink(dir);
++	return ret;
++}
++
++static const struct inode_operations bpf_dir_iops = {
++	.lookup = simple_lookup,
++	.mkdir = bpf_mkdir,
++	.rmdir = bpf_rmdir,
++	.unlink = bpf_unlink,
++	.rename = simple_rename,
++};
++
++static int bpf_fill_super(struct super_block *sb, void *data, int silent)
++{
++	struct inode *root;
++
++	sb->s_magic = BPF_FS_MAGIC;
++	sb->s_op = &bpf_super_ops;
++	sb->s_time_gran = 1;
++	root = bpf_get_inode(sb, NULL, S_IFDIR | 0755);
++	if (!root)
++		return -ENOMEM;
++	sb->s_root = d_make_root(root);
++	if (!sb->s_root) {
++		iput(root);
++		return -ENOMEM;
++	}
++	return 0;
++}
++
++static struct dentry *bpf_mount(struct file_system_type *fs_type, int flags,
++				const char *dev_name, void *data)
++{
++	return mount_nodev(fs_type, flags, data, bpf_fill_super);
++}
++
++static struct file_system_type bpf_fs_type = {
++	.name = "bpf",
++	.mount = bpf_mount,
++	.kill_sb = kill_litter_super,
++};
++
++static const struct super_operations bpf_super_ops = {
++	.statfs = simple_statfs,
++	.drop_inode = generic_delete_inode,
++};
++
++/* Resolve a user pathname for pin: parent must exist on bpffs. */
++static int bpf_pin_path(const char __user *upath, struct path *parent,
++			struct dentry **dentry, char *name, int name_len)
++{
++	char *path;
++	char *base;
++	int ret;
++
++	{
++		struct filename *fname = getname(upath);
++
++		if (IS_ERR(fname))
++			return PTR_ERR(fname);
++		path = kstrdup(fname->name, GFP_KERNEL);
++		putname(fname);
++		if (!path)
++			return -ENOMEM;
++	}
++	base = strrchr(path, '/');
++	if (!base || base[1] == 0) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (strlen(base + 1) >= name_len) {
++		ret = -ENAMETOOLONG;
++		goto out;
++	}
++	strcpy(name, base + 1);
++	if (base == path)
++		base[1] = 0;
++	else
++		*base = 0;
++	ret = kern_path(path, LOOKUP_DIRECTORY, parent);
++	if (ret)
++		goto out;
++	if (parent->mnt->mnt_sb->s_magic != BPF_FS_MAGIC) {
++		ret = -EINVAL;
++		path_put(parent);
++		goto out;
++	}
++	mutex_lock(&parent->dentry->d_inode->i_mutex);
++	*dentry = lookup_one_len(name, parent->dentry, strlen(name));
++	if (IS_ERR(*dentry)) {
++		ret = PTR_ERR(*dentry);
++		mutex_unlock(&parent->dentry->d_inode->i_mutex);
++		path_put(parent);
++		goto out;
++	}
++	if ((*dentry)->d_inode) {
++		ret = -EEXIST;
++		dput(*dentry);
++		mutex_unlock(&parent->dentry->d_inode->i_mutex);
++		path_put(parent);
++		goto out;
++	}
++	ret = 0;
++out:
++	kfree(path);
++	return ret;
++}
++
++int bpf_obj_pin(union bpf_attr *attr)
++{
++	struct path parent;
++	struct dentry *dentry;
++	struct inode *inode;
++	struct bpf_obj *obj;
++	char name[NAME_MAX + 1];
++	struct fd f;
++	int ret;
++
++	if (attr->file_flags & ~BPF_F_PATH_FD)
++		return -EINVAL;
++	if (attr->file_flags & BPF_F_PATH_FD)
++		return -EOPNOTSUPP;
++
++	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
++	if (!obj)
++		return -ENOMEM;
++
++	f = fdget(attr->bpf_fd);
++	if (!f.file) {
++		kfree(obj);
++		return -EBADF;
++	}
++	/* try map first, then prog; bpf_map_get() fdputs on mismatch,
++	 * so probe with a fresh fdget for the second attempt.
++	 */
++	obj->map = bpf_map_get(f);
++	if (!IS_ERR(obj->map)) {
++		obj->type = BPF_OBJ_MAP;
++		bpf_map_inc(obj->map);
++		fdput(f);
++	} else {
++		struct bpf_prog *prog = bpf_prog_get(attr->bpf_fd);
++
++		if (IS_ERR(prog)) {
++			kfree(obj);
++			return PTR_ERR(prog);
++		}
++		obj->type = BPF_OBJ_PROG;
++		obj->prog = prog; /* bpf_prog_get already took a ref */
++	}
++
++	ret = bpf_pin_path((void __user *)(unsigned long)attr->pathname,
++			   &parent, &dentry, name, sizeof(name));
++	if (ret)
++		goto err_put_obj;
++
++	inode = bpf_get_inode(parent.mnt->mnt_sb, parent.dentry->d_inode,
++			      S_IFREG | 0600);
++	if (!inode) {
++		ret = -ENOSPC;
++		dput(dentry);
++		mutex_unlock(&parent.dentry->d_inode->i_mutex);
++		path_put(&parent);
++		goto err_put_obj;
++	}
++	inode->i_private = obj;
++	inode->i_size = 0;
++	d_instantiate(dentry, inode);
++	dget(dentry);
++	parent.dentry->d_inode->i_mtime =
++		parent.dentry->d_inode->i_ctime = CURRENT_TIME;
++	mutex_unlock(&parent.dentry->d_inode->i_mutex);
++	path_put(&parent);
++	return 0;
++
++err_put_obj:
++	if (obj->type == BPF_OBJ_MAP)
++		bpf_map_put(obj->map);
++	else
++		bpf_prog_put(obj->prog);
++	kfree(obj);
++	return ret;
++}
++
++int bpf_obj_get(union bpf_attr *attr)
++{
++	struct path path;
++	struct inode *inode;
++	struct bpf_obj *obj;
++	int ret;
++
++	if (attr->file_flags & ~BPF_F_PATH_FD)
++		return -EINVAL;
++	if (attr->file_flags & BPF_F_PATH_FD)
++		return -EOPNOTSUPP;
++
++	{
++		struct filename *fname = getname(
++			(void __user *)(unsigned long)attr->pathname);
++
++		if (IS_ERR(fname))
++			return PTR_ERR(fname);
++		ret = kern_path(fname->name, 0, &path);
++		putname(fname);
++	}
++	if (ret)
++		return ret;
++	if (path.mnt->mnt_sb->s_magic != BPF_FS_MAGIC) {
++		ret = -EINVAL;
++		goto out;
++	}
++	inode = path.dentry->d_inode;
++	obj = inode ? inode->i_private : NULL;
++	if (!obj) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (obj->type == BPF_OBJ_MAP) {
++		bpf_map_inc(obj->map);
++		ret = bpf_map_new_fd(obj->map);
++	} else {
++		bpf_prog_inc(obj->prog);
++		ret = bpf_prog_new_fd(obj->prog);
++	}
++out:
++	path_put(&path);
++	return ret;
++}
++
++static int __init bpf_fs_init(void)
++{
++	return register_filesystem(&bpf_fs_type);
++}
++fs_initcall(bpf_fs_init);
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index ba61c8c1..92743aff 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -16,6 +16,31 @@
+ #include <linux/file.h>
+ #include <linux/license.h>
+ #include <linux/filter.h>
++#include <linux/cpumask.h>
++
++int bpf_map_init_from_attr(struct bpf_map *map, union bpf_attr *attr)
++{
++	map->key_size = attr->key_size;
++	map->value_size = attr->value_size;
++	map->max_entries = attr->max_entries;
++	map->map_flags = attr->map_flags;
++	memcpy(map->name, attr->map_name, sizeof(map->name));
++	map->name[sizeof(map->name) - 1] = 0;
++	return 0;
++}
++
++bool bpf_map_is_percpu(const struct bpf_map *map)
++{
++	return map->map_type == BPF_MAP_TYPE_PERCPU_HASH ||
++	       map->map_type == BPF_MAP_TYPE_PERCPU_ARRAY;
++}
++
++u32 bpf_map_value_size_user(const struct bpf_map *map)
++{
++	if (bpf_map_is_percpu(map))
++		return nr_cpu_ids * round_up(map->value_size, 8);
++	return map->value_size;
++}
+ 
+ static LIST_HEAD(bpf_map_types);
+ 
+@@ -75,6 +100,21 @@ static const struct file_operations bpf_map_fops = {
+ 	.release = bpf_map_release,
+ };
+ 
++void bpf_map_inc(struct bpf_map *map)
++{
++	atomic_inc(&map->refcnt);
++}
++
++int bpf_map_new_fd(struct bpf_map *map)
++{
++	int err = anon_inode_getfd("bpf-map", &bpf_map_fops, map,
++				   O_RDWR | O_CLOEXEC);
++
++	if (err < 0)
++		bpf_map_put(map);
++	return err;
++}
++
+ /* helper macro to check that unused fields 'union bpf_attr' are zero */
+ #define CHECK_ATTR(CMD) \
+ 	memchr_inv((void *) &attr->CMD##_LAST_FIELD + \
+@@ -83,7 +123,7 @@ static const struct file_operations bpf_map_fops = {
+ 		   offsetof(union bpf_attr, CMD##_LAST_FIELD) - \
+ 		   sizeof(attr->CMD##_LAST_FIELD)) != NULL
+ 
+-#define BPF_MAP_CREATE_LAST_FIELD max_entries
++#define BPF_MAP_CREATE_LAST_FIELD btf_vmlinux_value_type_id
+ /* called via syscall */
+ static int map_create(union bpf_attr *attr)
+ {
+@@ -93,6 +133,13 @@ static int map_create(union bpf_attr *attr)
+ 	err = CHECK_ATTR(BPF_MAP_CREATE);
+ 	if (err)
+ 		return -EINVAL;
++	/* B1: inner-map/BTF/ifindex maps are later batches */
++	if (attr->inner_map_fd || attr->map_ifindex || attr->btf_fd ||
++	    attr->btf_key_type_id || attr->btf_value_type_id ||
++	    attr->btf_vmlinux_value_type_id)
++		return -EOPNOTSUPP;
++	if ((attr->map_flags & BPF_F_NUMA_NODE) == 0 && attr->numa_node)
++		return -EINVAL;
+ 
+ 	/* find map type and init map: hashtable vs rbtree vs bloom vs ... */
+ 	map = find_and_alloc_map(attr);
+@@ -141,7 +188,7 @@ static void __user *u64_to_ptr(__u64 val)
+ }
+ 
+ /* last field in 'union bpf_attr' used by this command */
+-#define BPF_MAP_LOOKUP_ELEM_LAST_FIELD value
++#define BPF_MAP_LOOKUP_ELEM_LAST_FIELD flags
+ 
+ static int map_lookup_elem(union bpf_attr *attr)
+ {
+@@ -155,6 +202,8 @@ static int map_lookup_elem(union bpf_attr *attr)
+ 
+ 	if (CHECK_ATTR(BPF_MAP_LOOKUP_ELEM))
+ 		return -EINVAL;
++	if (attr->flags)
++		return -EINVAL;
+ 
+ 	map = bpf_map_get(f);
+ 	if (IS_ERR(map))
+@@ -169,20 +218,37 @@ static int map_lookup_elem(union bpf_attr *attr)
+ 	if (copy_from_user(key, ukey, map->key_size) != 0)
+ 		goto free_key;
+ 
+-	err = -ESRCH;
++	value = kmalloc(bpf_map_value_size_user(map), GFP_USER);
++	if (!value) {
++		err = -ENOMEM;
++		goto free_key;
++	}
++
+ 	rcu_read_lock();
+-	value = map->ops->map_lookup_elem(map, key);
+-	if (!value)
+-		goto err_unlock;
++	if (map->ops->map_lookup_elem_user)
++		err = map->ops->map_lookup_elem_user(map, key, value);
++	else {
++		void *v = map->ops->map_lookup_elem(map, key);
++
++		if (v) {
++			memcpy(value, v, map->value_size);
++			err = 0;
++		} else {
++			err = -ENOENT;
++		}
++	}
++	rcu_read_unlock();
++	if (err)
++		goto free_value;
+ 
+ 	err = -EFAULT;
+-	if (copy_to_user(uvalue, value, map->value_size) != 0)
+-		goto err_unlock;
++	if (copy_to_user(uvalue, value, bpf_map_value_size_user(map)) != 0)
++		goto free_value;
+ 
+ 	err = 0;
+ 
+-err_unlock:
+-	rcu_read_unlock();
++free_value:
++	kfree(value);
+ free_key:
+ 	kfree(key);
+ err_put:
+@@ -190,7 +256,7 @@ err_put:
+ 	return err;
+ }
+ 
+-#define BPF_MAP_UPDATE_ELEM_LAST_FIELD value
++#define BPF_MAP_UPDATE_ELEM_LAST_FIELD flags
+ 
+ static int map_update_elem(union bpf_attr *attr)
+ {
+@@ -219,19 +285,24 @@ static int map_update_elem(union bpf_attr *attr)
+ 		goto free_key;
+ 
+ 	err = -ENOMEM;
+-	value = kmalloc(map->value_size, GFP_USER);
++	value = kmalloc(bpf_map_value_size_user(map), GFP_USER);
+ 	if (!value)
+ 		goto free_key;
+ 
+ 	err = -EFAULT;
+-	if (copy_from_user(value, uvalue, map->value_size) != 0)
++	if (copy_from_user(value, uvalue, bpf_map_value_size_user(map)) != 0)
+ 		goto free_value;
+ 
+ 	/* eBPF program that use maps are running under rcu_read_lock(),
+ 	 * therefore all map accessors rely on this fact, so do the same here
+ 	 */
+ 	rcu_read_lock();
+-	err = map->ops->map_update_elem(map, key, value);
++	if (map->ops->map_update_elem_user)
++		err = map->ops->map_update_elem_user(map, key, value,
++						     attr->flags);
++	else
++		err = map->ops->map_update_elem(map, key, value,
++						attr->flags);
+ 	rcu_read_unlock();
+ 
+ free_value:
+@@ -243,7 +314,7 @@ err_put:
+ 	return err;
+ }
+ 
+-#define BPF_MAP_DELETE_ELEM_LAST_FIELD key
++#define BPF_MAP_DELETE_ELEM_LAST_FIELD flags
+ 
+ static int map_delete_elem(union bpf_attr *attr)
+ {
+@@ -271,7 +342,7 @@ static int map_delete_elem(union bpf_attr *attr)
+ 		goto free_key;
+ 
+ 	rcu_read_lock();
+-	err = map->ops->map_delete_elem(map, key);
++	err = map->ops->map_delete_elem(map, key, attr->flags);
+ 	rcu_read_unlock();
+ 
+ free_key:
+@@ -282,7 +353,7 @@ err_put:
+ }
+ 
+ /* last field in 'union bpf_attr' used by this command */
+-#define BPF_MAP_GET_NEXT_KEY_LAST_FIELD next_key
++#define BPF_MAP_GET_NEXT_KEY_LAST_FIELD flags
+ 
+ static int map_get_next_key(union bpf_attr *attr)
+ {
+@@ -457,8 +528,36 @@ struct bpf_prog *bpf_prog_get(u32 ufd)
+ 	return prog;
+ }
+ 
++void bpf_prog_inc(struct bpf_prog *prog)
++{
++	atomic_inc(&prog->aux->refcnt);
++}
++
++int bpf_prog_new_fd(struct bpf_prog *prog)
++{
++	int err = anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog,
++				   O_RDWR | O_CLOEXEC);
++
++	if (err < 0)
++		bpf_prog_put(prog);
++	return err;
++}
++
++struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type)
++{
++	struct bpf_prog *prog = bpf_prog_get(ufd);
++
++	if (IS_ERR(prog))
++		return prog;
++	if (prog->aux->prog_type != type) {
++		bpf_prog_put(prog);
++		return ERR_PTR(-EINVAL);
++	}
++	return prog;
++}
++
+ /* last field in 'union bpf_attr' used by this command */
+-#define	BPF_PROG_LOAD_LAST_FIELD log_buf
++#define	BPF_PROG_LOAD_LAST_FIELD attach_prog_fd
+ 
+ static int bpf_prog_load(union bpf_attr *attr)
+ {
+@@ -470,6 +569,15 @@ static int bpf_prog_load(union bpf_attr *attr)
+ 
+ 	if (CHECK_ATTR(BPF_PROG_LOAD))
+ 		return -EINVAL;
++	/* B1: BTF/func_info/line_info are B5; ifindex prep is later */
++	if (attr->prog_btf_fd || attr->func_info_rec_size ||
++	    attr->func_info || attr->func_info_cnt ||
++	    attr->line_info_rec_size || attr->line_info ||
++	    attr->line_info_cnt || attr->attach_btf_id ||
++	    attr->attach_prog_fd || attr->prog_ifindex)
++		return -EOPNOTSUPP;
++	if (attr->expected_attach_type >= __MAX_BPF_ATTACH_TYPE)
++		return -EINVAL;
+ 
+ 	/* copy eBPF program license from user space */
+ 	if (strncpy_from_user(license, u64_to_ptr(attr->license),
+@@ -500,6 +608,9 @@ static int bpf_prog_load(union bpf_attr *attr)
+ 
+ 	atomic_set(&prog->aux->refcnt, 1);
+ 	prog->aux->is_gpl_compatible = is_gpl;
++	prog->aux->expected_attach_type = attr->expected_attach_type;
++	memcpy(prog->aux->name, attr->prog_name, sizeof(prog->aux->name));
++	prog->aux->name[sizeof(prog->aux->name) - 1] = 0;
+ 
+ 	/* find program type: socket_filter vs tracing_filter */
+ 	err = find_prog_type(type, prog);
+@@ -597,6 +708,19 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
+ 	case BPF_PROG_LOAD:
+ 		err = bpf_prog_load(&attr);
+ 		break;
++	case BPF_OBJ_PIN:
++		err = bpf_obj_pin(&attr);
++		break;
++	case BPF_OBJ_GET:
++		err = bpf_obj_get(&attr);
++		break;
++	case BPF_PROG_ATTACH:
++	case BPF_PROG_DETACH:
++		/* cgroup attach machinery is batch B3; socket_filter
++		 * attaches via SO_ATTACH_BPF in B1.
++		 */
++		err = -EOPNOTSUPP;
++		break;
+ 	default:
+ 		err = -EINVAL;
+ 		break;
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index dbed4b44..4b591a8d 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -202,6 +202,7 @@ struct verifier_env {
+ 	struct verifier_state_list **explored_states; /* search pruning optimization */
+ 	struct bpf_map *used_maps[MAX_USED_MAPS]; /* array of map's used by eBPF program */
+ 	u32 used_map_cnt;		/* number of used maps */
++	bool allow_ptr_leaks;
+ };
+ 
+ /* verbose verifier prints what it's seeing
+@@ -315,7 +316,9 @@ static const char *const bpf_jmp_string[] = {
+ 	[BPF_EXIT >> 4] = "exit",
+ };
+ 
+-static void print_bpf_insn(const struct bpf_verifier_env *env,
++struct verifier_env;
++
++static void print_bpf_insn(const struct verifier_env *env,
+ 			   const struct bpf_insn *insn)
+ {
+ 	u8 class = BPF_CLASS(insn->code);
+@@ -792,6 +795,8 @@ static int check_func_arg(struct verifier_env *env, u32 regno,
+ 		expected_type = CONST_IMM;
+ 	} else if (arg_type == ARG_CONST_MAP_PTR) {
+ 		expected_type = CONST_PTR_TO_MAP;
++	} else if (arg_type == ARG_PTR_TO_CTX) {
++		expected_type = PTR_TO_CTX;
+ 	} else {
+ 		verbose("unsupported arg_type %d\n", arg_type);
+ 		return -EFAULT;
+diff --git a/net/core/filter.c b/net/core/filter.c
+index 905224b2..7b149abd 100644
+--- a/net/core/filter.c
++++ b/net/core/filter.c
+@@ -41,6 +41,7 @@
+ #include <asm/uaccess.h>
+ #include <asm/unaligned.h>
+ #include <linux/filter.h>
++#include <linux/bpf.h>
+ #include <linux/ratelimit.h>
+ #include <linux/seccomp.h>
+ #include <linux/if_vlan.h>
+@@ -819,6 +820,15 @@ static void bpf_release_orig_filter(struct bpf_prog *fp)
+ 
+ static void __bpf_prog_release(struct bpf_prog *prog)
+ {
++#ifdef CONFIG_BPF_SYSCALL
++	/* eBPF programs loaded via bpf() carry a refcount and used
++	 * maps; classic filters (prog_type UNSPEC) do not.
++	 */
++	if (prog->aux && prog->aux->prog_type != BPF_PROG_TYPE_UNSPEC) {
++		bpf_prog_put(prog);
++		return;
++	}
++#endif
+ 	bpf_release_orig_filter(prog);
+ 	bpf_prog_free(prog);
+ }
+@@ -1131,6 +1141,10 @@ int sk_get_filter(struct sock *sk, struct sock_filter __user *ubuf,
+ 	 * so no conversion/decode needed anymore.
+ 	 */
+ 	fprog = filter->prog->orig_prog;
++	if (!fprog) { /* eBPF program: no classic filter to return */
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
+ 
+ 	ret = fprog->len;
+ 	if (!len)
+@@ -1153,3 +1167,102 @@ out:
+ 	release_sock(sk);
+ 	return ret;
+ }
++
++#ifdef CONFIG_BPF_SYSCALL
++/*
++ * MIX1 B1: socket_filter and cgroup_skb program types.
++ *
++ * Context is struct sk_buff directly (3.18-era verifier has no
++ * __sk_buff ctx-access rewriting; that arrives with the B2 verifier
++ * swap).  is_valid_access therefore whitelists exact sk_buff field
++ * offsets/sizes for read, plus mark/priority for write.  Programs
++ * compiled against modern __sk_buff offsets will not verify yet --
++ * documented B1 limitation, not a silent alias.
++ */
++static bool skb_ctx_is_valid_access(int off, int size,
++				    enum bpf_access_type type)
++{
++#define SKB_FIELD(field, access)					\
++	if (off == offsetof(struct sk_buff, field) &&			\
++	    size == FIELD_SIZEOF(struct sk_buff, field) &&		\
++	    ((access) & type))						\
++		return true
++	SKB_FIELD(len, BPF_READ);
++	SKB_FIELD(data_len, BPF_READ);
++	SKB_FIELD(mac_len, BPF_READ);
++	SKB_FIELD(hdr_len, BPF_READ);
++	SKB_FIELD(queue_mapping, BPF_READ);
++	SKB_FIELD(tc_index, BPF_READ);
++	SKB_FIELD(skb_iif, BPF_READ);
++	SKB_FIELD(priority, BPF_READ | BPF_WRITE);
++	SKB_FIELD(hash, BPF_READ);
++	SKB_FIELD(vlan_tci, BPF_READ);
++	SKB_FIELD(protocol, BPF_READ);
++	SKB_FIELD(mark, BPF_READ | BPF_WRITE);
++#undef SKB_FIELD
++	return false;
++}
++
++static struct bpf_verifier_ops sk_filter_verifier_ops = {
++	.get_func_proto = bpf_base_func_proto,
++	.is_valid_access = skb_ctx_is_valid_access,
++};
++
++static struct bpf_prog_type_list sk_filter_tl = {
++	.ops = &sk_filter_verifier_ops,
++	.type = BPF_PROG_TYPE_SOCKET_FILTER,
++};
++
++/* cgroup_skb shares the skb context/helpers in B1; the cgroup attach
++ * machinery itself is batch B3, so programs can load and pin but
++ * BPF_PROG_ATTACH still returns -EOPNOTSUPP.
++ */
++static struct bpf_prog_type_list cgroup_skb_tl = {
++	.ops = &sk_filter_verifier_ops,
++	.type = BPF_PROG_TYPE_CGROUP_SKB,
++};
++
++static int __init register_bpf_prog_types(void)
++{
++	bpf_register_prog_type(&sk_filter_tl);
++	bpf_register_prog_type(&cgroup_skb_tl);
++	return 0;
++}
++late_initcall(register_bpf_prog_types);
++
++int sk_attach_bpf(u32 ufd, struct sock *sk)
++{
++	struct sk_filter *fp, *old_fp;
++	struct bpf_prog *prog;
++	int err;
++
++	if (sock_flag(sk, SOCK_FILTER_LOCKED))
++		return -EPERM;
++
++	prog = bpf_prog_get_type(ufd, BPF_PROG_TYPE_SOCKET_FILTER);
++	if (IS_ERR(prog))
++		return PTR_ERR(prog);
++
++	fp = kmalloc(sizeof(*fp), GFP_KERNEL);
++	if (!fp) {
++		bpf_prog_put(prog);
++		return -ENOMEM;
++	}
++	fp->prog = prog;
++	atomic_set(&fp->refcnt, 0);
++
++	if (!sk_filter_charge(sk, fp)) {
++		__sk_filter_release(fp);
++		return -ENOMEM;
++	}
++
++	old_fp = rcu_dereference_protected(sk->sk_filter,
++					   sock_owned_by_user(sk));
++	rcu_assign_pointer(sk->sk_filter, fp);
++	if (old_fp)
++		sk_filter_uncharge(sk, old_fp);
++	err = 0;
++	return err;
++}
++EXPORT_SYMBOL_GPL(sk_attach_bpf);
++#endif /* CONFIG_BPF_SYSCALL */
+diff --git a/net/core/sock.c b/net/core/sock.c
+index 774e9141..32803fbb 100644
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -910,6 +910,20 @@ set_rcvbuf:
+ 		ret = sk_detach_filter(sk);
+ 		break;
+ 
++#ifdef CONFIG_BPF_SYSCALL
++	case SO_ATTACH_BPF:
++		ret = -EINVAL;
++		if (optlen == sizeof(u32)) {
++			u32 ufd;
++
++			ret = -EFAULT;
++			if (copy_from_user(&ufd, optval, sizeof(ufd)))
++				break;
++			ret = sk_attach_bpf(ufd, sk);
++		}
++		break;
++#endif
++
+ 	case SO_LOCK_FILTER:
+ 		if (sock_flag(sk, SOCK_FILTER_LOCKED) && !valbool)
+ 			ret = -EPERM;

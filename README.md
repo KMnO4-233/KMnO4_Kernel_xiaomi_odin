@@ -1,4 +1,4 @@
-# KMnO4-Kernel — 阶段 1–5 暂存分支（muse/kmno4-stage1-5）
+# KMnO4-Kernel — 阶段 1–7 暂存分支（muse/kmno4-stage1-5）
 
 Xiaomi MIX 4（odin，Snapdragon 888 Plus / SM8350-AC）Linux 7.3 GKI 内核移植研究工程的
 阶段 1–5 文档、补丁、配置、脚本、校验和与已回收编译产物。双轨路线：
@@ -33,3 +33,14 @@ Xiaomi MIX 4（odin，Snapdragon 888 Plus / SM8350-AC）Linux 7.3 GKI 内核移�
 
 原则：以真实源码 commit、构建日志和实机测试证据为准；未验证事项明确标注，
 不以版本字符串或任务清单代替证据。
+
+## 2026-12-26 里程碑补入（未验证启动）
+
+- 阶段 6：`docs/stage06-clang11-modules.md`、`checksums/stage06.sha256`、
+  `artifacts/kmno4-54-clang11-modules.tar.gz`（99 个 .ko）与 manifest。
+- 阶段 7 DTS 产物：`artifacts/Image-7.3.10-KMnO4-odin-{lto-none,full-lto}-UNTESTED`
+  与 `artifacts/sm8350-xiaomi-odin.dtb`（文档见 `docs/stage07-dts-expansion.md`）。
+- MIX1 阶段 4：`mix1/reports/STAGE4-B1-EROFS-2026-12-26.md`、
+  `mix1/kernel/patches/stage4/` 两补丁+config、B1 与 B1+erofs 两版 Image.gz-dtb。
+
+全部新增产物**已编译、未验证启动**，禁止直接 flash。
