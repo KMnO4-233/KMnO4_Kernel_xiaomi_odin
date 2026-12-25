@@ -74,3 +74,157 @@ CONFIG_QCOM_SPMI_ADC5=y
 # evidence #10): amps probe standalone only.
 CONFIG_SND_SOC=y
 CONFIG_SND_SOC_CS35L41_I2C=y
+
+# --- 2026-12-26 stage08-B: first-tier target = kernel up + Android 11
+# init in ramdisk. Audit basis: actual built .config
+# (cnb-artifacts config-7.3.10-odin-lto-none), NOT fragment intent.
+# Several stage07 "=y" lines were silently capped to =m by modular
+# parents (olddefconfig demotion); parents are pinned =y below.
+# Drivers whose DTS nodes do not exist yet are deliberately NOT
+# enabled here (no padding); see stage08-B report for the 待DTS list
+# (panel/mdss, touch, PM8008, pmic-glink/battmgr, watchdog, Type-C).
+
+# Console: GENI serial was already =y in defconfig; pin it so the
+# fragment is self-describing. Driver dev_name is ttyMSM, matching
+# stock console=ttyMSM0 -- BUT all sm8350.dtsi uart nodes are
+# status="disabled" and odin DTS has no serial alias yet (debug
+# UART routing unconfirmed), so no console device probes until the
+# DTS side enables the right uart. pstore console (above) is the
+# only log capture path for now.
+CONFIG_SERIAL_QCOM_GENI=y
+CONFIG_SERIAL_QCOM_GENI_CONSOLE=y
+
+# Cap fixes for stage07 nodes (actual .config was =m despite =y):
+# PHY_QCOM_QMP=m capped PHY_QCOM_QMP_UFS (UFS phy, node enabled);
+# LEDS_CLASS_FLASH=m capped LEDS_QCOM_FLASH (pm8350c flash node);
+# SOUND/SND=m capped SND_SOC + SND_SOC_CS35L41_I2C (i2c8 amps).
+CONFIG_PHY_QCOM_QMP=y
+CONFIG_PHY_QCOM_QMP_UFS=y
+CONFIG_LEDS_CLASS_FLASH=y
+CONFIG_LEDS_QCOM_FLASH=y
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_CS35L41_I2C=y
+
+# USB gadget for adb: DWC3 + QCOM glue + HS phy already =y and the
+# usb_1 node is enabled (HS-only). configfs gadget stack was =m
+# (USB_LIBCOMPOSITE/USB_CONFIGFS), capping every USB_F_* function
+# to =m; Android init creates the adb gadget via configfs +
+# FunctionFS (ffs.adb) before any module loading, so the whole
+# stack must be built in. USB_CONFIGFS_F_FS (bool) was already =y.
+# No MTP/ACC configfs function exists upstream; Android does MTP
+# over FunctionFS too. TYPEC stays =m: no Type-C connector DTS
+# node yet (待DTS, pmic-glink/UCSI stage).
+CONFIG_USB_LIBCOMPOSITE=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_F_FS=y
+
+# GENI SE DMA + LLCC: gpi_dma0/2 and system-cache-controller nodes
+# are enabled in sm8350.dtsi and referenced by the enabled
+# i2c8/13/15 buses; both drivers were =m, so DMA channels would be
+# absent in an Image-only boot.
+CONFIG_QCOM_GPI_DMA=y
+CONFIG_QCOM_LLCC=y
+
+# Device-mapper for first-stage init: it creates dm-verity devices
+# for system/vendor/etc, dm-snapshot for Virtual A/B, dm-crypt for
+# metadata encryption. BLK_DEV_DM was =m and the targets were off;
+# first-stage init runs from ramdisk before modules exist.
+# DM_VERITY_FEC: stock partitions may carry FEC data.
+# NOTE: Android vendor targets dm-default-key/dm-bow/dm-user do not
+# exist upstream (no Kconfig symbols); snapshot COW merge via
+# dm-user is a known gap, not fixable by config.
+CONFIG_BLK_DEV_DM=y
+CONFIG_DM_VERITY=y
+CONFIG_DM_VERITY_FEC=y
+CONFIG_DM_SNAPSHOT=y
+CONFIG_DM_CRYPT=y
+CONFIG_DM_UEVENT=y
+
+# Filesystems first-stage/second-stage init mounts: ext4 already
+# =y; f2fs (userdata) and erofs (read-only partitions) were off,
+# overlayfs/fuse were =m (vendor overlay + sdcard FUSE in A11).
+CONFIG_F2FS_FS=y
+CONFIG_EROFS_FS=y
+CONFIG_EROFS_FS_ZIP=y
+CONFIG_OVERLAY_FS=y
+CONFIG_FUSE_FS=y
+# FBE (file-based encryption on userdata) + fs-verity (APK/apex):
+# both were off; FS_ENCRYPTION also selects inline-crypto support
+# matching the already-=y UFS crypto path.
+CONFIG_FS_ENCRYPTION=y
+CONFIG_FS_VERITY=y
+
+# SELinux: SECURITY_SELINUX symbol was absent from .config because
+# its dependency SECURITY_NETWORK was off. Android init loads the
+# policy and expects /sys/fs/selinux; without it init fails early.
+# DEVELOP=y => kernel starts permissive unless enforcing=1 on the
+# cmdline, which is the desired first-tier bring-up mode (policy
+# mismatches log instead of blocking init). This is the kernel-side
+# mechanism; androidboot.selinux=permissive is parsed by Android
+# init, not the kernel. LSM list must name selinux or the compiled
+# LSM is never initialised; list reduced to selinux only (Android
+# parity; landlock/lockdown/loadpin/ipe from defconfig can only
+# interfere with module/policy loading during bring-up).
+CONFIG_SECURITY_NETWORK=y
+CONFIG_SECURITY_PATH=y
+CONFIG_SECURITY_SELINUX=y
+CONFIG_SECURITY_SELINUX_DEVELOP=y
+CONFIG_SECURITY_SELINUX_BOOTPARAM=y
+CONFIG_LSM="selinux"
+
+# Binder: was off. servicemanager/hwservicemanager and every HAL
+# need /dev/binder,hwbinder,vndbinder (default device list) plus
+# binderfs for the A11+ mount layout. Bool options, no DTS needed.
+CONFIG_ANDROID_BINDER_IPC=y
+CONFIG_ANDROID_BINDERFS=y
+
+# dmabuf heaps replace ION (ION has no upstream symbol anymore):
+# gralloc/HWC allocate via /dev/dma_heap/{system,cma}; heap drivers
+# were =m.
+CONFIG_DMABUF_HEAPS=y
+CONFIG_DMABUF_HEAPS_SYSTEM=y
+CONFIG_DMABUF_HEAPS_CMA=y
+
+# PSI: was off; lmkd (A11) requires /proc/pressure/*. BPF syscall
+# + JIT already =y; JIT_ALWAYS_ON matches Android (no interpreter
+# fallback for netbpfload programs). DEBUG_INFO_BTF deliberately
+# NOT enabled: local host has no pahole and DEBUG_INFO_REDUCED=y
+# blocks it; revisit when BPF CO-RE programs actually need it.
+CONFIG_PSI=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+
+# zram: Android init sets up zram swap from init.rc; was off.
+CONFIG_ZRAM=y
+
+# --- 2026-12-26 stage08 PM8008/panel/pmic-glink (patch 0005) ---
+# PM8008 x2 on i2c13, optional-irq driver patch (stock DT has no
+# irq evidence; regulator-only probe). Built in: camera supplies
+# must exist before any module loading in Image-only boot.
+CONFIG_MFD_QCOM_PM8008=y
+CONFIG_REGULATOR_QCOM_PM8008=y
+
+# k8 panel + mdss/dsi0: DRM/DRM_MSM were =m, which caps the panel
+# driver to =m; Image-only boot has no modules, so the whole
+# display stack goes built-in. GPU zap firmware is still
+# unresolved: adreno probe is expected to fail without it, but
+# the DPU/DSI KMS path is independent (UNVERIFIED on device).
+CONFIG_DRM=y
+# QCOM_OCMEM was =m and caps DRM_MSM to =m (depends QCOM_OCMEM || =n).
+CONFIG_QCOM_OCMEM=y
+CONFIG_DRM_MSM=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_DRM_PANEL_XIAOMI_K8_42_02_0A=y
+
+# pmic-glink + battmgr + UCSI: depends RPMSG (already =y), TYPEC,
+# DRM, NET. TYPEC was =m (stage08-B note: no connector node yet);
+# it must be =y or QCOM_PMIC_GLINK is capped to =m. No connector
+# child in DTS and ADSP firmware-name unevidenced, so this only
+# waits for the charger_pd service; no charging claimed.
+CONFIG_TYPEC=y
+# TYPEC_UCSI was =m and caps UCSI_PMIC_GLINK to =m (if TYPEC_UCSI).
+CONFIG_TYPEC_UCSI=y
+CONFIG_QCOM_PMIC_GLINK=y
+CONFIG_BATTERY_QCOM_BATTMGR=y
+CONFIG_UCSI_PMIC_GLINK=y

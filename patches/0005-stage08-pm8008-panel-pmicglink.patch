@@ -1,0 +1,821 @@
+KMnO4-Kernel stage08: PM8008 optional-irq + k8 panel/mdss + pmic-glink
+
+Applies on top of patches/0001+0004 against linux v7.3.10
+(ea5adf2e9e933a41805de530979d773340ee0cc0). Design/evidence:
+docs/stage08-pm8008-panel-pmicglink-evidence.md.
+
+- PM8008 x2 on i2c13 (scheme B): stock addresses/supplies/14 LDO
+  voltage ranges, reset-gpios gpio33/35 ACTIVE_LOW (stock chip-en
+  pins; enable==reset-inverted is an inference). Stock DT has no
+  irq evidence, deviating from the upstream binding (interrupts
+  required); local qcom-pm8008 optional-irq patch probes
+  regulator-only (temp-alarm/gpio children skipped).
+- New panel-xiaomi-k8-42-02-0a driver (project-local compatible
+  xiaomi,k8-42-02-0a, unregistered upstream): 1080x2400 cmd mode,
+  DSC 1.1 slice 1080x12 bpc10 bpp8, three stock timings
+  60/90/120 Hz, on/pre-off/off tables mechanically translated
+  from stock DT (100+2+2 cmds), backlight DCS 0x51 12-bit
+  0..4095 init 100 non-inverted (stock inverted-dbv flag
+  contradicts evidenced values). prepare() programs 60 Hz rate
+  bytes only; dynamic refresh switching not wired (drm_panel has
+  no mode-set hook). HBM/AOD/FOD dropped.
+- DTS: mdss/mdss_dsi0/mdss_dsi0_phy enable + panel@0
+  (vddio/vddd/avdd stock routing, reset gpio24, TE gpio82
+  recorded only); vdda=pm8350_l6 / vdds=pm8350_l5 are sm8350-hdk
+  template values, NOT odin evidence. pmic-glink node without
+  connector; ADSP firmware-name unevidenced, node only waits
+  for charger_pd, no charging claimed.
+- Config: configs/odin-7.3.fragment stage08 section (PM8008,
+  DRM/DRM_MSM/panel, TYPEC/pmic-glink/battmgr/UCSI built-in,
+  with QCOM_OCMEM/TYPEC_UCSI cap fixes).
+
+NOT verified on device. Do not flash.
+
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 67fc67134..6ea5bf275 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -1408,6 +1408,19 @@ config DRM_PANEL_WIDECHIPS_WS2401
+ 	  480x800 display controller used in panels such as Samsung LMS380KF01.
+ 	  This display is used in the Samsung Galaxy Ace 2 GT-I8160 (Codina).
+ 
++config DRM_PANEL_XIAOMI_K8_42_02_0A
++	tristate "Xiaomi k8 42 02 0a (MIX 4 / odin)"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	select DRM_DISPLAY_DSC_HELPER
++	select DRM_DISPLAY_HELPER
++	help
++	  Say Y here if you want to enable support for the Xiaomi
++	  k8 42 02 0a 1080x2400 AMOLED DSI cmd-mode DSC panel used
++	  in the Xiaomi MIX 4 (odin). Project-local driver
++	  (KMnO4-Kernel); not verified on device.
++
+ config DRM_PANEL_XINPENG_XPP055C272
+ 	tristate "Xinpeng XPP055C272 panel driver"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3b523cf37..1d61bda62 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -136,4 +136,5 @@ obj-$(CONFIG_DRM_PANEL_VISIONOX_RM692E5) += panel-visionox-rm692e5.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
++obj-$(CONFIG_DRM_PANEL_XIAOMI_K8_42_02_0A) += panel-xiaomi-k8-42-02-0a.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
+diff --git a/drivers/gpu/drm/panel/panel-xiaomi-k8-42-02-0a.c b/drivers/gpu/drm/panel/panel-xiaomi-k8-42-02-0a.c
+new file mode 100644
+index 000000000..6499a9198
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-xiaomi-k8-42-02-0a.c
+@@ -0,0 +1,469 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Xiaomi MIX 4 (odin) "k8 42 02 0a" AMOLED DSI panel driver
++ * (KMnO4-Kernel project-local; compatible "xiaomi,k8-42-02-0a" is
++ * not registered upstream).
++ *
++ * All panel data is translated from the stock odin DT
++ * (kernel_devicetree odin-r-oss):
++ *   display/dsi-panel-k8-42-02-0a-dsc-cmd.dtsi (timings, DSC,
++ *     on/pre-off/off command tables, reset sequence, TE)
++ *   display/lahaina-sde-display-common.dtsi:230-266 (supplies)
++ *   xiaomi/xiaomi-sm8350-common.dtsi:279-289 (backlight 2..4095,
++ *     init 100, TE gpio82, reset gpio24)
++ *   xiaomi/odin-sm8350.dtsi (vddio/vddd fixed regulators, avdd=L13C)
++ * Command tables below are a mechanical translation of the stock
++ * vendor format (dtype,last,vc,ack,wait_le16,len,payload): dtype
++ * 0x39 -> generic write, 0x05 -> DCS write, wait -> msleep.
++ * The trailing sleep-out (0x11, 80 ms) and display-on (0x29) of
++ * the stock on-table are issued from enable() after the DSC PPS,
++ * mirroring other upstream DSC cmd-mode panels.
++ *
++ * Known gaps, NOT verified on device:
++ * - The three stock timings (60/90/120 Hz) differ in the on-table
++ *   only in two rate bytes (bf/2f: 02/01, 05/02, 03/03) plus the
++ *   timing-switch table. drm_panel has no mode-set hook, so
++ *   prepare() always programs the 60 Hz rate bytes; selecting the
++ *   90/120 Hz modes changes host timings only. Dynamic refresh
++ *   switching is not wired up.
++ * - Stock qcom,mdss-dsi-bl-inverted-dbv contradicts the evidenced
++ *   0x51 values (0x0fff = max in the mi HBM sequence); backlight
++ *   is implemented non-inverted, 12-bit big-endian via
++ *   mipi_dsi_dcs_set_display_brightness_large().
++ * - mi,* features (HBM/AOD/FOD/demura/local-HBM) have no upstream
++ *   equivalent and are dropped.
++ * - TE gpio (tlmm 82) is described in DTS for the record; the
++ *   upstream msm DSI host does not consume a panel TE gpio.
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++
++#include <drm/display/drm_dsc.h>
++#include <drm/display/drm_dsc_helper.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++struct xiaomi_k8 {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[3];
++};
++
++static inline struct xiaomi_k8 *to_xiaomi_k8(struct drm_panel *panel)
++{
++	return container_of(panel, struct xiaomi_k8, panel);
++}
++
++static void k8_on_cmds(struct mipi_dsi_multi_context *ctx)
++{
++	{ static const u8 d[] = { 0x99, 0x10 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x90, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x91, 0xab, 0x28, 0x00, 0x0c, 0xc2, 0x00, 0x03, 0x1c, 0x01, 0x7e, 0x00, 0x0f, 0x08, 0xbb, 0x04, 0x3d, 0x10, 0xf0 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x03, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x2c, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x51, 0x00, 0x00, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x35, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x2a, 0x00, 0x00, 0x04, 0x37 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x2b, 0x00, 0x00, 0x09, 0x5f }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x53, 0x20 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x02 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x03 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xbf, 0x02 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x2f, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc3, 0x9b, 0x01, 0x92, 0xd0, 0x20, 0x01, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xcd, 0x05, 0x61 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd2, 0x00, 0x00, 0x11 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x06 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd2, 0x05 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x0f }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd2, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x09 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd2, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xce, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xff, 0xaa, 0x55, 0xa5, 0x80 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x61 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf3, 0x80 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc0, 0x4e }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x08 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb5, 0x32 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x0b }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb5, 0x33, 0x23, 0x2b }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x04 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xcb, 0x06 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x29 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd9, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd9, 0x80 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x07 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb2, 0x07, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x17 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb2, 0x0f, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x07 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc0, 0x05 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc9, 0x21, 0x00, 0x27, 0xd9, 0x27, 0xd9, 0x00, 0x00, 0x3f, 0xe0, 0x8e, 0xc6, 0x3f, 0xe0, 0x8e, 0xc6, 0x80, 0x06, 0x33, 0xd5, 0xf1, 0x00, 0x16, 0x13, 0x00, 0x7b, 0x78, 0x33, 0xd0, 0x27, 0xd9, 0x0f, 0x9b, 0x9b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xca, 0x27, 0x00, 0x27, 0xd9, 0x27, 0xd9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0xe0, 0x8e, 0xc6, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7c, 0x13, 0x00, 0xe1, 0x78, 0x33, 0xd0, 0x00, 0x00, 0x03, 0x65, 0x9b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xcb, 0x2d, 0x00, 0x27, 0xd9, 0x27, 0xd9, 0x00, 0x00, 0x3f, 0xe0, 0x8e, 0xc6, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x79, 0x00, 0x7b, 0xde, 0x33, 0x70, 0x00, 0x00, 0x0c, 0x9b, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xcc, 0x2b, 0x00, 0x27, 0xd9, 0x27, 0xd9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xf9, 0xcc, 0x2a, 0x0f, 0x00, 0x7c, 0x79, 0x00, 0xe1, 0xde, 0x33, 0x7f, 0xd8, 0x27, 0x00, 0x65, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x05 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x06 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xec, 0x00, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc5, 0x10 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc0, 0x4e, 0xf3 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x02 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc0, 0x21 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x04 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc2, 0x14 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb1, 0x03 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb2, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb8, 0x0f, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x03 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb8, 0x07, 0x70, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc7, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xb7, 0x00, 0x40, 0x04 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x0b }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xca, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x08 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc1, 0xa7, 0x00, 0x3b, 0x81, 0x90, 0x1e }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x06 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc1, 0x64, 0x89, 0xa4, 0xbb, 0xcf, 0xe1, 0xf1 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc2, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc3, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc4, 0x44, 0x00, 0x00, 0x44, 0x00, 0x00, 0x44, 0x00, 0x00, 0x04, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc5, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00, 0x88, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc6, 0x11 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc7, 0x50, 0x50, 0x60, 0x70, 0x70, 0x80, 0x80, 0x80 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc8, 0x50, 0x50, 0x60, 0x70, 0x80, 0x80, 0xa0, 0xa0 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xc9, 0x20, 0x20, 0x30, 0x40, 0x50, 0x70, 0xb0, 0xb0 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xca, 0x00, 0x14, 0x27, 0x00, 0x4e, 0x9d, 0x21, 0x3b, 0x74, 0xb8, 0xb0, 0x3e, 0x0f, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xcb, 0x00, 0x13, 0x25, 0x00, 0x4a, 0x95, 0x21, 0x29, 0x52, 0xa8, 0x42, 0x94, 0x0f, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xcd, 0x00, 0x0f, 0x1f, 0x00, 0x3d, 0x7a, 0x10, 0xf5, 0xea, 0xcb, 0x5c, 0x69, 0x0f, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xce, 0x22, 0x00, 0x00, 0x22, 0x00, 0x00, 0x22, 0x00, 0x00, 0x22, 0x00, 0x00, 0x22, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x0f }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xce, 0x22, 0x00, 0x00, 0x22, 0x00, 0x00, 0x22, 0x00, 0x00, 0x22, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x1b }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xce, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x22 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd2, 0x00, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x6f, 0x02 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xd2, 0x10, 0x00, 0x87, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++}
++
++static void k8_pre_off_cmds(struct mipi_dsi_multi_context *ctx)
++{
++	{ static const u8 d[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x01 }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0xce, 0x0c }; mipi_dsi_generic_write_multi(ctx, d, sizeof(d)); }
++}
++
++static void k8_off_cmds(struct mipi_dsi_multi_context *ctx)
++{
++	{ static const u8 d[] = { 0x28, 0x00 }; mipi_dsi_dcs_write_buffer_multi(ctx, d, sizeof(d)); }
++	{ static const u8 d[] = { 0x10, 0x00 }; mipi_dsi_dcs_write_buffer_multi(ctx, d, sizeof(d)); }
++	mipi_dsi_msleep(ctx, 100);
++}
++
++/*
++ * Stock reset sequence <0 10>, <1 10>, <0 1>, <1 10> (level, ms).
++ * reset-gpios is GPIO_ACTIVE_HIGH in DTS, so gpiod value == level.
++ */
++static void xiaomi_k8_reset(struct xiaomi_k8 *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(1);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(10);
++}
++
++static int xiaomi_k8_prepare(struct drm_panel *panel)
++{
++	struct xiaomi_k8 *ctx = to_xiaomi_k8(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++	int ret;
++
++	/* vddio/vddd/avdd, stock post-on sleep 2 ms each. */
++	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	if (ret < 0)
++		return ret;
++	msleep(2);
++
++	xiaomi_k8_reset(ctx);
++
++	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++	k8_on_cmds(&dsi_ctx);
++	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++
++	if (dsi_ctx.accum_err) {
++		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies),
++				       ctx->supplies);
++		return dsi_ctx.accum_err;
++	}
++
++	mipi_dsi_compression_mode(ctx->dsi, true);
++	return 0;
++}
++
++static int xiaomi_k8_enable(struct drm_panel *panel)
++{
++	struct xiaomi_k8 *ctx = to_xiaomi_k8(panel);
++	struct mipi_dsi_device *dsi = ctx->dsi;
++	struct drm_dsc_picture_parameter_set pps;
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
++
++	if (!dsi->dsc) {
++		dev_err(&dsi->dev, "DSC not attached to DSI\n");
++		return -ENODEV;
++	}
++
++	drm_dsc_pps_payload_pack(&pps, dsi->dsc);
++	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
++
++	/* Stock on-table tail: sleep out, 80 ms, display on. */
++	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 80);
++	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++
++	return dsi_ctx.accum_err;
++}
++
++static int xiaomi_k8_disable(struct drm_panel *panel)
++{
++	struct xiaomi_k8 *ctx = to_xiaomi_k8(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++	k8_pre_off_cmds(&dsi_ctx);
++	k8_off_cmds(&dsi_ctx);
++	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++
++	return dsi_ctx.accum_err;
++}
++
++static int xiaomi_k8_unprepare(struct drm_panel *panel)
++{
++	struct xiaomi_k8 *ctx = to_xiaomi_k8(panel);
++
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	/* Stock pre-off sleep 2 ms before supplies drop. */
++	msleep(2);
++	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	return 0;
++}
++
++/*
++ * Stock timings, all 1080x2400, hfp/hbp/hpw 40/20/10:
++ *   60 Hz:  vbp/vfp/vpw 2000/2704/2
++ *   90 Hz:  vbp/vfp/vpw 1000/1336/2
++ *   120 Hz: vbp/vfp/vpw  500/ 652/2
++ * Physical size 69.5 x 154.5 mm (stock 695/1545 in 0.1 mm).
++ * The huge vertical porches are the stock cmd-mode TE pacing;
++ * pixel clocks work out to ~490 MHz for all three rates.
++ * prepare() programs the 60 Hz panel rate bytes (see header).
++ */
++static const struct drm_display_mode xiaomi_k8_modes[] = {
++	{
++		.clock = 490314,
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 40,
++		.hsync_end = 1080 + 40 + 10,
++		.htotal = 1080 + 40 + 10 + 20,
++		.vdisplay = 2400,
++		.vsync_start = 2400 + 2704,
++		.vsync_end = 2400 + 2704 + 2,
++		.vtotal = 2400 + 2704 + 2 + 2000,
++		.width_mm = 70,
++		.height_mm = 155,
++		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++	}, {
++		.clock = 490383,
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 40,
++		.hsync_end = 1080 + 40 + 10,
++		.htotal = 1080 + 40 + 10 + 20,
++		.vdisplay = 2400,
++		.vsync_start = 2400 + 1336,
++		.vsync_end = 2400 + 1336 + 2,
++		.vtotal = 2400 + 1336 + 2 + 1000,
++		.width_mm = 70,
++		.height_mm = 155,
++		.type = DRM_MODE_TYPE_DRIVER,
++	}, {
++		.clock = 490452,
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 40,
++		.hsync_end = 1080 + 40 + 10,
++		.htotal = 1080 + 40 + 10 + 20,
++		.vdisplay = 2400,
++		.vsync_start = 2400 + 652,
++		.vsync_end = 2400 + 652 + 2,
++		.vtotal = 2400 + 652 + 2 + 500,
++		.width_mm = 70,
++		.height_mm = 155,
++		.type = DRM_MODE_TYPE_DRIVER,
++	},
++};
++
++static int xiaomi_k8_get_modes(struct drm_panel *panel,
++			       struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(xiaomi_k8_modes); i++) {
++		mode = drm_mode_duplicate(connector->dev,
++					  &xiaomi_k8_modes[i]);
++		if (!mode)
++			return i;
++		drm_mode_probed_add(connector, mode);
++	}
++
++	return ARRAY_SIZE(xiaomi_k8_modes);
++}
++
++static const struct drm_panel_funcs xiaomi_k8_funcs = {
++	.prepare = xiaomi_k8_prepare,
++	.unprepare = xiaomi_k8_unprepare,
++	.enable = xiaomi_k8_enable,
++	.disable = xiaomi_k8_disable,
++	.get_modes = xiaomi_k8_get_modes,
++};
++
++static int xiaomi_k8_bl_update_status(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	u16 brightness = backlight_get_brightness(bl);
++
++	/* DCS 0x51, 12-bit big-endian; stock range 2..4095. */
++	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
++}
++
++static const struct backlight_ops xiaomi_k8_bl_ops = {
++	.update_status = xiaomi_k8_bl_update_status,
++};
++
++static struct backlight_device *
++xiaomi_k8_create_backlight(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.brightness = 100,
++		.max_brightness = 4095,
++	};
++
++	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++					      &xiaomi_k8_bl_ops, &props);
++}
++
++static int xiaomi_k8_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct xiaomi_k8 *ctx;
++	struct drm_dsc_config *dsc;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct xiaomi_k8, panel,
++				   &xiaomi_k8_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	dsc = devm_kzalloc(dev, sizeof(*dsc), GFP_KERNEL);
++	if (!dsc)
++		return -ENOMEM;
++
++	/* Stock DSC: version 0x11, slice 1080x12, bpc 10, bpp 8. */
++	dsc->dsc_version_major = 0x1;
++	dsc->dsc_version_minor = 0x1;
++	dsc->slice_height = 12;
++	dsc->slice_width = 1080;
++	dsc->slice_count = 1;
++	dsc->bits_per_component = 10;
++	dsc->bits_per_pixel = 8 << 4;
++	dsc->block_pred_enable = true;
++	dsi->dsc = dsc;
++
++	ctx->supplies[0].supply = "vddio";
++	ctx->supplies[1].supply = "vddd";
++	ctx->supplies[2].supply = "avdd";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ctx->supplies),
++				      ctx->supplies);
++	if (ret < 0)
++		return ret;
++
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "failed to get reset-gpios\n");
++
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	/* Stock: cmd mode, 4 lanes, burst, bpp 24, TE pin. */
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_LPM |
++			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
++	ctx->panel.prepare_prev_first = true;
++
++	ctx->panel.backlight = xiaomi_k8_create_backlight(dsi);
++	if (IS_ERR(ctx->panel.backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
++				     "failed to create backlight\n");
++
++	drm_panel_add(&ctx->panel);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0) {
++		dev_err(dev, "failed to attach to DSI host: %d\n", ret);
++		drm_panel_remove(&ctx->panel);
++	}
++
++	return ret;
++}
++
++static void xiaomi_k8_remove(struct mipi_dsi_device *dsi)
++{
++	struct xiaomi_k8 *ctx = mipi_dsi_get_drvdata(dsi);
++
++	mipi_dsi_detach(dsi);
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id xiaomi_k8_of_match[] = {
++	{ .compatible = "xiaomi,k8-42-02-0a" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, xiaomi_k8_of_match);
++
++static struct mipi_dsi_driver xiaomi_k8_driver = {
++	.probe = xiaomi_k8_probe,
++	.remove = xiaomi_k8_remove,
++	.driver = {
++		.name = "panel-xiaomi-k8-42-02-0a",
++		.of_match_table = xiaomi_k8_of_match,
++	},
++};
++module_mipi_dsi_driver(xiaomi_k8_driver);
++
++MODULE_DESCRIPTION("Xiaomi k8 42 02 0a AMOLED DSI panel driver (odin, KMnO4-Kernel)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mfd/qcom-pm8008.c b/drivers/mfd/qcom-pm8008.c
+index 60204cc9a..65a7f1a6e 100644
+--- a/drivers/mfd/qcom-pm8008.c
++++ b/drivers/mfd/qcom-pm8008.c
+@@ -183,6 +183,17 @@ static const struct mfd_cell pm8008_cells[] = {
+ 	MFD_CELL_NAME("pm8008-gpio"),
+ };
+ 
++/*
++ * KMnO4-Kernel (odin): stock DT has no PM8008 interrupt (no
++ * interrupts property, no irq gpio in odin/common pinctrl), which
++ * deviates from the upstream binding where interrupts is required.
++ * Without an IRQ only the regulator child can work; temp-alarm
++ * needs its IRQ resource and the gpio child needs the irq domain.
++ */
++static const struct mfd_cell pm8008_cells_no_irq[] = {
++	MFD_CELL_NAME("pm8008-regulator"),
++};
++
+ static void devm_irq_domain_fwnode_release(void *data)
+ {
+ 	struct fwnode_handle *fwnode = data;
+@@ -231,6 +242,15 @@ static int pm8008_probe(struct i2c_client *client)
+ 	 */
+ 	usleep_range(1000, 2000);
+ 
++	if (client->irq <= 0) {
++		dev_warn(dev,
++			 "no interrupt described; regulator-only mode (temp-alarm/gpio disabled)\n");
++		return devm_mfd_add_devices(dev, PLATFORM_DEVID_AUTO,
++					    pm8008_cells_no_irq,
++					    ARRAY_SIZE(pm8008_cells_no_irq),
++					    NULL, 0, NULL);
++	}
++
+ 	name = devm_kasprintf(dev, GFP_KERNEL, "%pOF-internal", dev->of_node);
+ 	if (!name)
+ 		return -ENOMEM;
+diff --git a/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts b/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts
+--- a/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts
++++ b/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts
+@@ -22,16 +22,16 @@
+  * NOT verified on device. Do not flash; fastboot boot only, and
+  * only under the project's flashing-guide discipline.
+  *
++ * Stage08 added panel k8/mdss/dsi, PM8008 x2 and pmic-glink
++ * (see end of file; all unverified on device).
+  * Deliberately still absent (evidence table difficulty in
+- * parentheses): panel k8 (medium, needs new panel driver; mdss/dpu/
+- * dsi therefore left disabled), touch st,spi (high), fingerprint
++ * parentheses): touch st,spi (high), fingerprint
+  * (extreme), camera (extreme), WLAN QCA6490 + PCIe0 enable (extreme;
+  * PCIe0 power sequencing is tied to cnss2), bluetooth (high),
+  * NFC sn-nci (high; i2c15 bus enabled only), AW8697 haptics (high),
+  * UWB sr100 (high), audio machine/bolero (high; cs35l41 amps added
+  * without a sound card), iris video (low but odin firmware name
+- * unevidenced), PM8008 camera PMICs on i2c13 (medium; bus enabled
+- * only), pmic-glink/battmgr charging (medium), remoteproc firmware
++ * unevidenced), remoteproc firmware
+  * names for adsp/cdsp/slpi/mpss (medium; odin firmware file names
+  * unevidenced, nodes left disabled).
+  * Inherited already-enabled from sm8350.dtsi, no board work needed:
+@@ -683,9 +683,8 @@
+ 
+ /*
+  * i2c13: stock qupv3_se13_i2c carries the PM8008 camera PMICs
+- * (evidence #21, medium). Bus enabled only; PM8008 nodes are
+- * next-stage work (voltages in DT/lahaina-pmic-overlay.dtsi:
+- * 62-194, no consumer until camera).
++ * (evidence #21). Bus enabled here; PM8008 nodes are appended
++ * at the end of this file (stage08).
+  */
+ &i2c13 {
+ 	status = "okay";
+@@ -770,3 +769,204 @@
+ 	vdda18-supply = <&pm8350c_l1>;
+ 	vdda33-supply = <&pm8350_l2>;
+ };
++
++/*
++ * PM8008 camera PMICs x2 (evidence #21, stage08 scheme B):
++ * DT/lahaina-pmic-overlay.dtsi:62-194 on qupv3_se13_i2c (= i2c13).
++ * Each chip occupies two I2C addresses (i: 0x8/0x9, j: 0xc/0xd);
++ * the upstream driver claims addr+1 as a dummy device, so only
++ * the base address is described. Supplies: S12B=pm8350_s12,
++ * S1C=pm8350c_s1, BOB=vreg_bob (DT/lahaina-regulators.dtsi).
++ * All 14 LDO voltage ranges are the stock values;
++ * qcom,min-dropout-voltage / qcom,hpm-min-load are vendor
++ * properties with no upstream binding and are dropped.
++ *
++ * IRQ GAP: stock DT has no interrupts property and no irq gpio
++ * for either chip, deviating from the upstream qcom,pm8008
++ * binding (interrupts required). The local optional-irq driver
++ * patch probes regulator-only in this case (temp-alarm/gpio
++ * children skipped). reset-gpios uses the stock chip-enable pins
++ * (tlmm gpio33/35, pinctrl output-high, drive 2;
++ * DT/lahaina-pinctrl.dtsi:2879-2905) as GPIO_ACTIVE_LOW so the
++ * driver's GPIOD_OUT_LOW drives them physically high, matching
++ * stock. "chip-en == reset inverted" is an inference, not stock
++ * documentation. Note gpio35 is also cs35l41 spksw in stock;
++ * spksw was dropped in stage07, so no current conflict, but
++ * re-check if the sound card stage restores it.
++ * No camera consumer yet; regulators probe standalone only.
++ * NOT verified on device.
++ */
++&i2c13 {
++	pm8008i: pmic@8 {
++		compatible = "qcom,pm8008";
++		reg = <0x8>;
++		reset-gpios = <&tlmm 33 GPIO_ACTIVE_LOW>;
++
++		vdd-l1-l2-supply = <&pm8350_s12>;
++		vdd-l3-l4-supply = <&vreg_bob>;
++		vdd-l5-supply = <&pm8350c_s1>;
++		vdd-l6-supply = <&vreg_bob>;
++		vdd-l7-supply = <&vreg_bob>;
++
++		regulators {
++			pm8008i_l1: ldo1 {
++				regulator-name = "pm8008i_l1";
++				regulator-min-microvolt = <1000000>;
++				regulator-max-microvolt = <1104000>;
++			};
++			pm8008i_l2: ldo2 {
++				regulator-name = "pm8008i_l2";
++				regulator-min-microvolt = <944000>;
++				regulator-max-microvolt = <1152000>;
++			};
++			pm8008i_l3: ldo3 {
++				regulator-name = "pm8008i_l3";
++				regulator-min-microvolt = <2696000>;
++				regulator-max-microvolt = <3000000>;
++			};
++			pm8008i_l4: ldo4 {
++				regulator-name = "pm8008i_l4";
++				regulator-min-microvolt = <2696000>;
++				regulator-max-microvolt = <2904000>;
++			};
++			pm8008i_l5: ldo5 {
++				regulator-name = "pm8008i_l5";
++				regulator-min-microvolt = <1696000>;
++				regulator-max-microvolt = <1800000>;
++			};
++			pm8008i_l6: ldo6 {
++				regulator-name = "pm8008i_l6";
++				regulator-min-microvolt = <2696000>;
++				regulator-max-microvolt = <2904000>;
++			};
++			pm8008i_l7: ldo7 {
++				regulator-name = "pm8008i_l7";
++				regulator-min-microvolt = <2696000>;
++				regulator-max-microvolt = <3000000>;
++			};
++		};
++	};
++
++	pm8008j: pmic@c {
++		compatible = "qcom,pm8008";
++		reg = <0xc>;
++		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
++
++		vdd-l1-l2-supply = <&pm8350_s12>;
++		vdd-l3-l4-supply = <&pm8350c_s1>;
++		vdd-l5-supply = <&vreg_bob>;
++		vdd-l6-supply = <&vreg_bob>;
++		vdd-l7-supply = <&vreg_bob>;
++
++		regulators {
++			pm8008j_l1: ldo1 {
++				regulator-name = "pm8008j_l1";
++				regulator-min-microvolt = <944000>;
++				regulator-max-microvolt = <1152000>;
++			};
++			pm8008j_l2: ldo2 {
++				regulator-name = "pm8008j_l2";
++				regulator-min-microvolt = <944000>;
++				regulator-max-microvolt = <1056000>;
++			};
++			pm8008j_l3: ldo3 {
++				regulator-name = "pm8008j_l3";
++				regulator-min-microvolt = <1728000>;
++				regulator-max-microvolt = <1800000>;
++			};
++			pm8008j_l4: ldo4 {
++				regulator-name = "pm8008j_l4";
++				regulator-min-microvolt = <1728000>;
++				regulator-max-microvolt = <1800000>;
++			};
++			pm8008j_l5: ldo5 {
++				regulator-name = "pm8008j_l5";
++				regulator-min-microvolt = <2696000>;
++				regulator-max-microvolt = <2904000>;
++			};
++			pm8008j_l6: ldo6 {
++				regulator-name = "pm8008j_l6";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++			pm8008j_l7: ldo7 {
++				regulator-name = "pm8008j_l7";
++				regulator-min-microvolt = <2808000>;
++				regulator-max-microvolt = <3600000>;
++			};
++		};
++	};
++};
++
++/*
++ * Display: mdss + DSI0 + PHY0 + k8 panel (evidence #4/#5).
++ * Panel supplies from stock: vddio=display_prim_vddi (gpio42),
++ * vddd=display_prim_vddd (gpio83), avdd=L13C=pm8350c_l13 (3.0 V)
++ * (DT/odin-sm8350.dtsi sde_dsi supplies); reset tlmm gpio24,
++ * TE tlmm gpio82 (xiaomi-sm8350-common.dtsi:279-289; TE is
++ * recorded here but the upstream msm DSI host does not consume
++ * a panel TE gpio).
++ * TEMPLATE VALUES, not odin evidence: mdss_dsi0 vdda-supply =
++ * pm8350_l6 (1.2 V) and phy vdds-supply = pm8350_l5 (0.88 V)
++ * follow the sm8350-hdk example (l6b 1p2 / l5b 0p88, same
++ * silicon); stock odin DT does not name these rails directly.
++ * Stock default-panel points at a sim node with bootloader
++ * probing; this single-board DTS wires the k8 panel directly
++ * and does not reproduce panel selection. NOT verified.
++ */
++&mdss {
++	status = "okay";
++};
++
++&mdss_dsi0_phy {
++	vdds-supply = <&pm8350_l5>;
++	status = "okay";
++};
++
++&mdss_dsi0 {
++	vdda-supply = <&pm8350_l6>;
++	status = "okay";
++
++	panel@0 {
++		compatible = "xiaomi,k8-42-02-0a";
++		reg = <0>;
++
++		vddio-supply = <&display_prim_vddi>;
++		vddd-supply = <&display_prim_vddd>;
++		avdd-supply = <&pm8350c_l13>;
++
++		reset-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
++		te-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
++
++		port {
++			panel_in: endpoint {
++				remote-endpoint = <&mdss_dsi0_out>;
++			};
++		};
++	};
++};
++
++&mdss_dsi0_out {
++	data-lanes = <0 1 2 3>;
++	remote-endpoint = <&panel_in>;
++};
++
++/*
++ * pmic-glink (evidence #7): stock node DT/lahaina.dtsi:5563-5586
++ * (channel PMIC_RTR_ADSP_APPS, protection domains tms/servreg +
++ * msm/adsp/charger_pd; battery-charger/ucsi/altmode children).
++ * Upstream binding needs only the compatible; battmgr/ucsi are
++ * auxiliary devices created when the ADSP service registers, so
++ * the stock children are not copied. No connector child:
++ * orientation gpio and Type-C graph endpoints have no odin
++ * evidence (extcon recorded separately in stage07).
++ * PREREQUISITE GAP: ADSP remoteproc firmware-name for odin is
++ * unevidenced and the adsp node stays disabled, so this node
++ * will only wait for the charger_pd service; no battery
++ * reporting is claimed. Do not invent a firmware name here.
++ */
++&soc {
++	pmic-glink {
++		compatible = "qcom,sm8350-pmic-glink", "qcom,pmic-glink";
++	};
++};

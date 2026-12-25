@@ -1,0 +1,35 @@
+# Stage 8A (2026-12-26) vendor_boot + dtbo experimental packaging, local only
+# ALL UNTESTED on device, DO NOT FLASH without backup/recovery confirmation.
+# Script: scripts/pack_vendor_boot_stage08.py (deterministic, rerun-verified)
+# Doc: docs/stage08a-vendor-boot-dtbo.md
+# our odin DTB 82944 B (input, from cnb-artifacts kmno4-7.3-dts)
+ebad4717c3e898252ee3ba45a0d44ca83faf7d94a2d21944538e7a84b6f7d1ec  sm8350-xiaomi-odin.dtb
+# vendor_boot A nomodules trimmed 94208 B
+0b5f47ed4a096c7b7b13e29dc1b19cc3c606d7c445423e86506e6565aa00c880  release/vendor_boot-odin-7.3dtb-nomodules-trimmed-experimental-untested.img
+# vendor_boot A nomodules trimmed+AVB footer(EOF) 94912 B
+ff10af6f33be4d3decb3fd28c5b1f77d87eb67c0d54942b488307dcabe4ad2a2  release/vendor_boot-odin-7.3dtb-nomodules-trimmed-avbfooter-experimental-untested.img
+# vendor_boot A nomodules AVB footer 96MiB stock-isomorphic 100663296 B
+8d30d4543d69fe0ad0af452bd2d7754baeba422db5741be61f89cad1b0384502  release/vendor_boot-odin-7.3dtb-nomodules-avbfooter-96MiB-experimental-untested.img
+# vendor_boot B stock-ramdisk trimmed 1925120 B
+7df6bf0a10525f0c24e55c60c0717988d554b18426b998945b9d06553d190fff  release/vendor_boot-odin-7.3dtb-stockramdisk-trimmed-experimental-untested.img
+# vendor_boot B stock-ramdisk trimmed+AVB footer(EOF) 1925824 B
+c72502e88f981d55c32fad36db086ee0beeb6ca5453a700c97e314a08b962b63  release/vendor_boot-odin-7.3dtb-stockramdisk-trimmed-avbfooter-experimental-untested.img
+# dtbo empty-overlay39 trimmed 14762186 B
+c01fd34e10f8c86cee65abbc75c009c1ea8eccd8f0397a0d20c232c9fd3fd1f9  release/dtbo-odin-emptyoverlay39-trimmed-experimental-untested.img
+# dtbo empty-overlay39 trimmed+AVB footer(EOF) 14766784 B
+a1926b65f5e68ca335bdfdab4f4bfe652ec1ea014855d48cecb9d54e053d8467  release/dtbo-odin-emptyoverlay39-trimmed-avbfooter-experimental-untested.img
+# dtbo empty-overlay39 AVB footer 16MiB stock-file-isomorphic 16777216 B
+d3393c5f0cf81c402b68a7e5f9004716138991661ba825349efa229c2bce6883  release/dtbo-odin-emptyoverlay39-avbfooter-16MiB-experimental-untested.img
+# empty overlay FDT alone (entry39 content) 271 B
+a46b2cd04bdd0af5ce650f32625bede6f88653a2c9dc071238bd4f6e3907032a  dtbo39-empty-overlay.fdt
+
+# Stage 8 PM8008/panel/pmic-glink (2026-12-26) local build, LTO_NONE, clang 23.1.8
+# ALL UNTESTED on device, DO NOT FLASH. Doc: docs/stage08-pm8008-panel-pmicglink-impl.md
+# Patch: patches/0005-stage08-pm8008-panel-pmicglink.patch (821 lines, 5 files)
+# Artifacts: ~/workspace/cnb-artifacts/2026-12-26/stage08-panel/ (prebuilt not in git)
+# Image 46131712 B
+467e5f9bf8d651131c69e923f0af85375d4bb69e8784ca72f5a3076c2a2992aa  Image-7.3.10-KMnO4-odin-stage08-panel-lto-none-UNTESTED
+# odin DTB 84880 B (stage07 82944 B, +1936 B)
+f2d35190661a99e33ebc25c5b861691dd970b143e3e8971ca52ae6aeca28dd71  sm8350-xiaomi-odin-stage08-panel.dtb
+# .config (=y 3432 / =m 1465)
+69a5a1a126d32674bd8cb62841e745d37983c855ae6c8d78a44834190af9d8e8  config-7.3.10-odin-stage08-panel-lto-none
