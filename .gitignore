@@ -1,0 +1,21 @@
+# 源码克隆与固件大文件不入 git（来源与 commit 记录在 docs/source-baseline.md）
+kernel/
+vendor/
+build/
+release/
+logs/
+*.zip
+*.tgz
+*.tar.*
+*.ko
+*.img
+__pycache__/
+# 密钥与凭据
+*.pem
+*.key
+.env
+*token*
+*secret*
+# 任务书原件含固件签名 URL，不入 git（本地保留）
+docs/开发任务书*.txt
+# 注意：artifacts/ 下 Image 与 .dtb 为本分支有意收录的已回收产物，不忽略

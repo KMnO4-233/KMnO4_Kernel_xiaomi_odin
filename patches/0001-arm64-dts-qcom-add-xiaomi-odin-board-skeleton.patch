@@ -1,0 +1,95 @@
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index 1c86e7e98..a034ad125 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -376,6 +376,7 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm8350-microsoft-surface-duo2.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8350-mtp.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8350-sony-xperia-sagami-pdx214.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8350-sony-xperia-sagami-pdx215.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= sm8350-xiaomi-odin.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8450-hdk.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8450-qrd.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8450-samsung-r0q.dtb
+diff --git a/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts b/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts
+new file mode 100644
+index 000000000..2f08d2e6f
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Xiaomi MIX 4 (odin) board DTS skeleton for KMnO4-Kernel stage 3.
++ *
++ * Evidence base (stage 1/2 static analysis, no device testing):
++ * - Device: Xiaomi MIX 4, codename odin, SM8350-AC (Snapdragon 888 Plus),
++ *   model 2106118C, hardware version V1 (user-confirmed, screenshot).
++ * - Stock firmware dtbo[39] model string:
++ *   "Odin based on Qualcomm Technologies, Inc SM8350",
++ *   qcom,board-id 0x10008, xiaomi,board-id 7. Stock odin support is an
++ *   overlay DTBO on top of multi-base Lahaina/LahainaP DTBs selected by
++ *   the bootloader; this single upstream-style board DTS does NOT
++ *   reproduce that multi-base selection logic yet.
++ * - ramoops: stock 5.4 kernel hardcodes physical 0xB0000000 / 4 MiB
++ *   (fs/pstore/ram.c ramoops_memreserve early param, console/pmsg each
++ *   half of the region, dump_oops=1), enabled via
++ *   CONFIG_CMDLINE="ramoops_memreserve=4M" in odin_QGKI.config.
++ *   Upstream has no such early param, so the equivalent reserved-memory
++ *   ramoops node is used here. CANDIDATE layout only: not verified on
++ *   device (iomem / bootloader occupancy / pstore readback unchecked,
++ *   see DECISIONS D8). Do not treat as proven safe.
++ *
++ * Deliberately absent: all peripheral nodes (display, touch, camera,
++ * audio, wlan, charging, ...). Their upstream bring-up needs per-device
++ * evidence from the stock overlay DT and is later-stage work; nothing
++ * is invented here. PMIC dtsi includes are likewise omitted until the
++ * exact PMIC population is confirmed from stock DT evidence.
++ */
++
++/dts-v1/;
++
++#include "sm8350.dtsi"
++
++/ {
++	model = "Xiaomi MIX 4 (odin)";
++	/*
++	 * "xiaomi,odin" is a project-local compatible, not yet registered
++	 * upstream; "qcom,sm8350" matches the SoC fallback used by other
++	 * sm8350 boards in this directory.
++	 */
++	compatible = "xiaomi,odin", "qcom,sm8350";
++	chassis-type = "handset";
++
++	aliases {
++		/* No serial alias yet: debug UART routing on odin is
++		 * unconfirmed (stock vendor_boot cmdline has
++		 * console=ttyMSM0, which does not identify the UART).
++		 */
++	};
++
++	chosen {
++		/* Bootargs intentionally not set here: stock boot cmdline
++		 * comes from vendor_boot / CONFIG_CMDLINE. See
++		 * configs/odin-7.3.fragment in the KMnO4-Kernel repo.
++		 */
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/*
++		 * Candidate ramoops region mirroring the stock layout:
++		 * 0xB0000000 + 4 MiB, console 2 MiB, pmsg 2 MiB.
++		 * NOT verified on device. record-size/ftrace-size are
++		 * zero in the stock setup (only console/pmsg/dump_oops
++		 * are set), so they are omitted here.
++		 */
++		ramoops@b0000000 {
++			compatible = "ramoops";
++			reg = <0 0xb0000000 0 0x400000>;
++			console-size = <0x200000>;
++			pmsg-size = <0x200000>;
++		};
++	};
++};

@@ -1,0 +1,22 @@
+KMnO4-Kernel: link BakaSU (locked commit ed005f8d) into drivers/
+
+drivers/kernelsu is a symlink to ../KernelSU/kernel in the isolated
+build copy; KernelSU/ is a full (unshallowed) copy of kernel/bakasu
+at ed005f8dd0eef218ec2b8b7f06a22004797a9c09. No remote setup script.
+
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -187,3 +187,4 @@
+ obj-$(CONFIG_INTERCONNECT)	+= interconnect/
+ obj-$(CONFIG_COUNTER)		+= counter/
+ obj-$(CONFIG_NXP_SR100)         += uwb-sr100/
++obj-$(CONFIG_KSU) += kernelsu/
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -232,4 +232,6 @@
+ 
+ source "drivers/uwb-sr100/Kconfig"
+ 
++source "drivers/kernelsu/Kconfig"
++
+ endmenu

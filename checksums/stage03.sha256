@@ -1,0 +1,9 @@
+# Stage 3 build artifacts (2026-12-23). Build outputs are not in git;
+# paths below are relative to the KMnO4-Kernel repo root.
+# Research track: Linux 7.3.10 @ ea5adf2e + patches/0001, defconfig + configs/odin-7.3.fragment, clang/LLD 23.1.8
+a0c7b406fe77b19c539d254e6949a12c0e6cdeb68c5514571cd50743a2e23797  build/linux-7.3.10-odin/arch/arm64/boot/Image
+dfe56a055fda0bb64dc2eb9a8912b84004ed68b07d4454563f59857ce6fb3b24  build/linux-7.3.10-odin/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dtb
+# Fallback track: odin 5.4.86 QGKI config (stage 2 generated), AOSP clang-r416183
+0ab01bb3a579b9fb2a0172a74f8463ab370331e962eb1239a50958b0d14fcdf7  build/odin-5.4-qgki/arch/arm64/boot/Image
+# Toolchain tarball: platform/prebuilts/clang/host/linux-x86 @ 7094e5df5e701d98ad2b7cf8959cb64ed79d4010
+0ee3b5a701a9e7681a7fc48b604bef4789951a0de11b556aaf83ab57dfa8d6b3  build/toolchains/clang-r416183.tar.gz

@@ -1,0 +1,18 @@
+# KMnO4-Kernel stage 4: BakaSU Manual Hook fragment for odin 5.4.86 QGKI.
+# Basis: DECISIONS D7 + logs/stage04-bakasu-hooks.md (official manual-integrate
+# page cross-checked against locked commit ed005f8d tools/manual_hook_check.mk).
+# Merge AFTER the QGKI config blend, before olddefconfig; verify afterwards
+# that MANUAL_HOOK=y and TRACEPOINT/SUSFS are not selected (choice default is
+# Tracepoint, which Kbuild rejects on GKI 1.0).
+CONFIG_KSU=y
+CONFIG_KSU_MANUAL_HOOK=y
+# Auto hooks usable on 5.4 (< 6.8 LSM change); explicit y, do not rely on
+# defaults so an upstream default change cannot silently switch paths.
+CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
+CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+# Already =y in generated QGKI config (gki_defconfig); asserted here so the
+# SELinux static-export check stays untriggered (see hooks report section 5).
+CONFIG_KALLSYMS_ALL=y
+# SUSFS intentionally absent: official support is 5.10+, odin is 5.4 QGKI.
+# KSU_DEBUG / DISABLE_MANAGER / DISABLE_POLICY stay at default n.

@@ -1,0 +1,13 @@
+# 本阶段（阶段 1）无固件/tarball 下载文件，故无 SHA256 条目。
+# 源码以 git commit 标识，见 docs/source-baseline.md。
+# 阶段 2 下载固件后，在此追加：<sha256>  <文件名>
+# Android 11 固件 V12.5.12.0.RKMCNXM（2026-12-23 下载，6,459,711,181 字节）
+36382eef55d78810178e578d06535ce1c0588df61f0ef09f0fac6c87f1af7f57  odin_images_V12.5.12.0.RKMCNXM_20211021.0000.00_11.0_cn_0d71adc934.tgz
+# 固件内提取镜像（vendor/odin-android11/extracted/）
+72c81e00f4a595ae8f5051a7f1a6d82885243333de587b6d0b758926fada7a07  boot.img
+2d150638a07bdcf1d06f4cf86cd17766c27a4004244e067c3a4ef15620a50532  boot-gki.img
+30f11d475009ab9e8d8fe41b9d4acdfbf594c42f009198ad04a74f86d209be82  vendor_boot.img
+11d5a03497a376a0550582e4b2f0c173deddfabf290f6364687c9261b17759b5  dtbo.img
+2756f426e6c1d99b1264314e0a25847430c0673c5c4a830a9dd16db400f9b69f  dtb.img
+6d42469c57912a481e711ba61ff0be3dce96334451f3cf80bba6fbe6abba37d6  vbmeta.img
+cd8954be409f9b9ba1969f4d358ab021033255a17336dcfd18df9d01f807eeb0  vbmeta_system.img

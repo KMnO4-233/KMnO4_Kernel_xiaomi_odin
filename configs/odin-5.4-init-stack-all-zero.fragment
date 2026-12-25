@@ -1,0 +1,12 @@
+# KMnO4-Kernel stage 5c analysis only (NOT built): single-variable
+# fragment for the branch "nobakasu clang11 also black-screens".
+# Stock IKCONFIG has CONFIG_INIT_STACK_ALL_ZERO=y; our builds have
+# CONFIG_INIT_STACK_NONE=y (choice default in
+# security/Kconfig.hardening). CC_HAS_AUTO_VAR_INIT_ZERO=y already
+# holds in the clang11 .config, so the choice member is selectable.
+# Merge onto the nobakasu clang11 .config, then olddefconfig; verify
+# afterwards INIT_STACK_ALL_ZERO=y and INIT_STACK_NONE unset.
+# Nothing else changes: this is the single-variable step. See
+# docs/stage05c-branch-prep.md section 3 for the full diff triage
+# and the follow-up combinations if this alone does not boot.
+CONFIG_INIT_STACK_ALL_ZERO=y

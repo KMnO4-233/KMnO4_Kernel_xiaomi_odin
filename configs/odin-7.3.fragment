@@ -1,0 +1,54 @@
+# KMnO4-Kernel odin config fragment for Linux 7.3.10 (research track)
+# Apply on top of arm64 defconfig, e.g.:
+#   make ARCH=arm64 LLVM=1 O=build/linux-7.3.10-odin defconfig
+#   scripts/kconfig/merge_config.sh -m -O build/linux-7.3.10-odin \
+#       build/linux-7.3.10-odin/.config configs/odin-7.3.fragment
+#   make ARCH=arm64 LLVM=1 O=build/linux-7.3.10-odin olddefconfig
+# Every entry lists its reason/source. GKI-style: core built-in,
+# device/vendor functionality modular where upstream allows.
+
+# Version identity: task-book format <version>-KMnO4-odin.
+# Real base is v7.3.10, so uname reports 7.3.10-KMnO4-odin.
+CONFIG_LOCALVERSION="-KMnO4-odin"
+# Do not append git suffix; shallow clone has no meaningful describe.
+# CONFIG_LOCALVERSION_AUTO is not set
+
+# SoC family (already =y in arm64 defconfig; pinned explicitly so the
+# fragment is self-describing and survives defconfig changes).
+CONFIG_ARCH_QCOM=y
+
+# pstore/ramoops: stock odin 5.4 QGKI has PSTORE/RAM/CONSOLE/PMSG all
+# =y (stage 2 IKCONFIG evidence). Upstream defconfig has PSTORE=y but
+# PSTORE_RAM=m and CONSOLE/PMSG off; a modular ramoops cannot capture
+# early boot crashes, so build the whole family in.
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+# FTRACE backend was not enabled in stock config. It depends on
+# FUNCTION_TRACER+DEBUG_FS; enabling FUNCTION_TRACER changes codegen
+# tree-wide, so it is NOT enabled for the stage 3 milestone build and
+# olddefconfig drops this line (verified in built .config). Revisit
+# when ftrace capture is actually needed.
+CONFIG_PSTORE_FTRACE=y
+
+# Stock cmdline parity: odin_QGKI.config sets
+# CONFIG_CMDLINE="ramoops_memreserve=4M". NOTE: that early param is a
+# Qualcomm 5.4 hack and does not exist in upstream 7.3 (checked
+# fs/pstore/ram.c); the DT reserved-memory ramoops node in
+# sm8350-xiaomi-odin.dts is the actual upstream mechanism. The string
+# is kept for traceability/comparison and is inert upstream; revisit
+# before any device test so logs are not misread as proof it worked.
+CONFIG_CMDLINE="ramoops_memreserve=4M"
+# Take cmdline from bootloader (vendor_boot supplies androidboot.*
+# etc. on stock firmware); CONFIG_CMDLINE above is then only a
+# fallback. (7.3 renamed the old CMDLINE_EXTEND choice to
+# CMDLINE_FROM_BOOTLOADER; verified against built .config.)
+CONFIG_CMDLINE_FROM_BOOTLOADER=y
+
+# No Full LTO: build host has ~7.8 GiB RAM (stage 0/1 measurement);
+# Full LTO link is expected to OOM. ThinLTO also left off for the
+# first milestone to keep build time/memory predictable.
+# CONFIG_LTO_CLANG_FULL is not set
+# CONFIG_LTO_CLANG_THIN is not set
+CONFIG_LTO_NONE=y
