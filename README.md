@@ -19,8 +19,7 @@ Xiaomi MIX 4（odin，Snapdragon 888 Plus / SM8350-AC）Linux 7.3 GKI 内核移�
 - `checksums/` — 源码与各阶段产物 SHA-256 记录。
 - `artifacts/` — 已回收的 CNB 编译产物：7.3.10 LTO_NONE / Full LTO Image 与 odin DTB
   （附 SHA256SUMS，未验证启动，见 `artifacts/README.md`）。
-- `mix1/` — 预留：MIX 1（lithium）澎湃 OS 4 移植轨产物位置（见 `mix1/README.md`）。
-- 5.4 clang11+BakaSU 与 MIX1 3.18+BPF 产物已回收补入 `artifacts/`、`mix1/`。
+- 5.4 clang11+BakaSU 产物已回收补入 `artifacts/`。MIX 1 内容已迁至 kmno4_kernel_xiaomi_msm8996 仓库 `muse/mix1-hyperos4` 分支。
 
 ## 阶段状态（截至 2026-12-25）
 
@@ -40,7 +39,5 @@ Xiaomi MIX 4（odin，Snapdragon 888 Plus / SM8350-AC）Linux 7.3 GKI 内核移�
   `artifacts/kmno4-54-clang11-modules.tar.gz`（99 个 .ko）与 manifest。
 - 阶段 7 DTS 产物：`artifacts/Image-7.3.10-KMnO4-odin-{lto-none,full-lto}-UNTESTED`
   与 `artifacts/sm8350-xiaomi-odin.dtb`（文档见 `docs/stage07-dts-expansion.md`）。
-- MIX1 阶段 4：`mix1/reports/STAGE4-B1-EROFS-2026-12-26.md`、
-  `mix1/kernel/patches/stage4/` 两补丁+config、B1 与 B1+erofs 两版 Image.gz-dtb。
 
 全部新增产物**已编译、未验证启动**，禁止直接 flash。
