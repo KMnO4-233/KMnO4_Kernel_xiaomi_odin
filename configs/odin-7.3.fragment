@@ -52,3 +52,25 @@ CONFIG_CMDLINE_FROM_BOOTLOADER=y
 # CONFIG_LTO_CLANG_FULL is not set
 # CONFIG_LTO_CLANG_THIN is not set
 CONFIG_LTO_NONE=y
+
+# --- 2026-12-26 DTS expansion (patch 0004) driver enablement ---
+# New board nodes: PMIC family, gpio-keys/hall, extcon, cs35l41 x2,
+# flash LED, UFS, USB HS, GPU. Image-only fastboot-boot testing has
+# no module packaging yet, so drivers for the new nodes are built in
+# where the defconfig had them modular. DRM_MSM stays modular: GPU
+# zap firmware distribution is unresolved, so freedreno cannot probe
+# yet regardless (evidence #6).
+CONFIG_I2C_QCOM_GENI=y
+CONFIG_SCSI_UFS_QCOM=y
+CONFIG_PHY_QCOM_QMP_UFS=y
+CONFIG_PHY_QCOM_USB_HS=y
+CONFIG_LEDS_QCOM_FLASH=y
+CONFIG_RTC_DRV_PM8XXX=y
+CONFIG_POWER_RESET_QCOM_PON=y
+CONFIG_QCOM_SPMI_TEMP_ALARM=y
+CONFIG_QCOM_SPMI_ADC5=y
+# cs35l41 was not enabled at all in defconfig; SND_SOC must go
+# built-in with it. No sound card yet (bolero/machine missing,
+# evidence #10): amps probe standalone only.
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_CS35L41_I2C=y

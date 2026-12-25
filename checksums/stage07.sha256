@@ -1,0 +1,8 @@
+# Stage 7 (2026-12-26) 7.3.10 odin DTS expansion, CNB build, clang/lld 19.1.7, -j20
+# UNTESTED on device, DO NOT FLASH. Artifacts: ~/workspace/cnb-artifacts/2026-12-26/kmno4-7.3-dts/
+# Image-7.3.10-KMnO4-odin-lto-none-UNTESTED 42052096 B
+a5134b38eb90ea3f68963861fdc28894de3d3a061cd5156d9482d7908019bc59  Image-7.3.10-KMnO4-odin-lto-none-UNTESTED
+# sm8350-xiaomi-odin.dtb 82944 B (skeleton was 69737 B)
+ebad4717c3e898252ee3ba45a0d44ca83faf7d94a2d21944538e7a84b6f7d1ec  sm8350-xiaomi-odin.dtb
+# Image-7.3.10-KMnO4-odin-full-lto-UNTESTED 50334208 B
+342f5d3faf6147fe62a0addec86570db8b63ce6d91fe57bb84e093ed9a318f69  Image-7.3.10-KMnO4-odin-full-lto-UNTESTED
