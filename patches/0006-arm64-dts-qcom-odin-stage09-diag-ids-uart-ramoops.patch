@@ -1,0 +1,77 @@
+--- a/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts
++++ b/arch/arm64/boot/dts/qcom/sm8350-xiaomi-odin.dts
+@@ -67,18 +67,37 @@
+ 	 */
+ 	compatible = "xiaomi,odin", "qcom,sm8350";
+ 	chassis-type = "handset";
++	/*
++	 * Stage09 diag (2026-12-26, panel combo reached fastboot,
++	 * no pstore): ABL board-selection IDs, evidence-labelled.
++	 * qcom,board-id/xiaomi,board-id verbatim from stock
++	 * odin-sm8350-overlay.dts (kernel_devicetree odin-r-oss):
++	 * <0x10008 0> / <0x7 0>. qcom,msm-id from stock
++	 * lahaina-v2.1.dtsi <415/456/501 0x20001>; device
++	 * dtb_idx=0 was matched to Lahaina V2.1 base in stage 4.
++	 * Whether ABL requires these on a single-DTB vendor_boot
++	 * is UNVERIFIED; this is the single-variable test.
++	 */
++	qcom,msm-id = <415 0x20001>, <456 0x20001>, <501 0x20001>;
++	qcom,board-id = <0x10008 0>;
++	xiaomi,board-id = <0x7 0>;
+ 
+ 	aliases {
+-		/* No serial alias yet: debug UART routing on odin is
+-		 * unconfirmed (stock vendor_boot cmdline has
+-		 * console=ttyMSM0, which does not identify the UART).
++		/*
++		 * Stage09: debug UART = uart2 serial@98c000
++		 * (qcom,geni-debug-uart in sm8350.dtsi; vendor_boot
++		 * cmdline earlycon=qcom_geni,0x0098c000 already
++		 * points here; sm8350-mtp/hdk use serial0=&uart2).
++		 * Physical routing on odin retail board UNVERIFIED.
+ 		 */
++		serial0 = &uart2;
+ 	};
+ 
+ 	chosen {
+ 		/* Bootargs intentionally not set here: stock boot
+ 		 * cmdline comes from vendor_boot / CONFIG_CMDLINE.
+ 		 */
++		stdout-path = "serial0:115200n8";
+ 	};
+ 
+ 	reserved-memory {
+@@ -90,15 +109,21 @@
+ 		 * Candidate ramoops region mirroring the stock
+ 		 * layout (stock 5.4 fs/pstore/ram.c hardcodes
+ 		 * 0xB0000000/4 MiB, console/pmsg each half,
+-		 * NOT verified on device (pstore readback unchecked).
+-		 * record-size/ftrace-size are zero in the stock
+-		 * setup, so they are omitted here.
++		 * ramoops_memreserve=4M): console 2 MiB, pmsg 2 MiB.
++		 * NOT verified on device (pstore readback unchecked;
++		 * 2026-12-26 panel combo still produced no pstore).
++		 * Stage09 deviation, labelled: record-size added
++		 * (stock is zero) so oops/panic records land in
++		 * dmesg-ramoops-* as well as console; sizes re-split
++		 * within the same 4 MiB: record 1 MiB + console
++		 * 2 MiB + pmsg 1 MiB. ftrace stays zero/omitted.
+ 		 */
+ 		ramoops@b0000000 {
+ 			compatible = "ramoops";
+ 			reg = <0 0xb0000000 0 0x400000>;
++			record-size = <0x100000>;
+ 			console-size = <0x200000>;
+-			pmsg-size = <0x200000>;
++			pmsg-size = <0x100000>;
+ 		};
+ 	};
+ 
+@@ -970,3 +995,7 @@
+ 	};
+ };
+ 
++/* Stage09 diag: enable debug UART (see aliases note above). */
++&uart2 {
++	status = "okay";
++};
