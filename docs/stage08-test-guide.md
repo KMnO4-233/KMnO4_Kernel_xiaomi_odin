@@ -246,3 +246,25 @@ vendor_boot/dtbo 日常使用或过夜。
 - cmdline 追加项与 ABL 自行追加/改写的合并结果；串口节点 disabled
   下 console/earlycon 是否有输出（本轮无串口线，靠 pstore/adb）。
 - ramoops 跨重启保留与 pstore 可读性；7.3 内核在实机上能跑多远。
+
+## 7. 2026-12-26 实机结果与 stage09 隔离顺序（增补）
+
+实机回传：panel 三镜像一起刷（含 boot 直接 flash）后重启进
+fastboot，已恢复原系统，仍无 pstore。判读修正：回 fastboot
+优先按 ABL 阶段拒绝/回退（单 DTB 无 msm-id/board-id、空
+overlay、boot trimmed 无 footer 直接 flash），内核挂死降为
+次选；无 pstore 无定位价值（原厂通道未验证）。详见
+docs/stage09-panel-fastboot-diagnosis.md。
+
+下一轮单变量隔离（boot 永不 flash，每步间恢复原厂确认进系统）：
+
+1. CONTROL fastboot boot（原厂 vendor_boot/dtbo 不动）。
+2. 只 flash stage09diag vendor_boot 96MiB 版
+   （`067a0732…003c`，DTB 已补 msm-id/board-id、uart2、
+   ramoops record-size）+ 空 overlay dtbo，配原厂 boot 重启，
+   只看形态（回 fastboot vs 黑屏）；必要时再拆 dtbo/vendor_boot
+   单刷隔离。
+3. ABL 接受后再 fastboot boot panel boot trimmed，黑屏测
+   +avbfooter 版。
+
+原厂 pstore 通道只读验证命令组见 stage09 文档 §4，先跑它再测。
