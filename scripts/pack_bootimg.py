@@ -18,11 +18,17 @@ def align(x, a=PAGE):
     return (x + a - 1) // a * a
 
 
-def make_avb_vbmeta_blob(image, partition_name):
+def make_avb_vbmeta_blob(image, partition_name, deterministic_salt=False):
     """Minimal AVB vbmeta blob (algorithm NONE) with one sha256 hash
     descriptor, mirroring the stock boot footer blob layout (896 B:
-    256 B header + 640 B aux). Digest = sha256(salt + image)."""
-    salt = os.urandom(32)
+    256 B header + 640 B aux). Digest = sha256(salt + image).
+    deterministic_salt derives the salt from the image so reruns are
+    byte-identical (stock avbtool uses a random salt)."""
+    if deterministic_salt:
+        salt = hashlib.sha256(b'KMnO4-stage08:' + partition_name.encode()
+                              + b':' + image).digest()
+    else:
+        salt = os.urandom(32)
     digest = hashlib.sha256(salt + image).digest()
     name = partition_name.encode()
     # AvbHashDescriptor body: image_size u64, hash_algorithm[32],
@@ -58,6 +64,8 @@ def main():
     ap.add_argument('--avb-hash-footer', action='store_true',
                     help='append AVB hash footer like stock (algorithm NONE vbmeta blob + AVBf footer; with --pad-to = partition size the footer sits at partition end as stock, with --pad-to 0 blob+footer are appended right after content at file end)')
     ap.add_argument('--partition-name', default='boot')
+    ap.add_argument('--deterministic-avb-salt', action='store_true',
+                    help='derive AVB salt from image content (reproducible reruns)')
     args = ap.parse_args()
 
     stock = open(args.stock_boot, 'rb').read()
@@ -91,7 +99,8 @@ def main():
     if args.pad_to and len(body) > args.pad_to:
         sys.exit(f'packed size {len(body)} exceeds partition {args.pad_to}')
     if args.avb_hash_footer:
-        blob = make_avb_vbmeta_blob(body, args.partition_name)
+        blob = make_avb_vbmeta_blob(body, args.partition_name,
+                                    args.deterministic_avb_salt)
         footer = make_avb_footer(len(body), len(body), len(blob))
         if args.pad_to:
             # stock layout: blob right after content, footer at partition end
