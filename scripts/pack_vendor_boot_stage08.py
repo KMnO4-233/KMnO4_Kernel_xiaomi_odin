@@ -25,7 +25,7 @@ algorithm NONE, one sha256 hash descriptor, no fingerprint property (honest
 labelling). Salt is deterministic (sha256 of a fixed label) so rebuilds are
 byte-identical; stock avbtool uses a random salt.
 """
-import gzip, hashlib, os, struct, sys
+import argparse, gzip, hashlib, os, struct, sys
 
 ROOT = os.path.expanduser("~/workspace/KMnO4-Kernel")
 STOCK_VB = f"{ROOT}/vendor/odin-android11/extracted/vendor_boot.img"
@@ -225,12 +225,19 @@ def pack_dtbo_empty39(stock_dtbo):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dtb", default=OUR_DTB)
+    ap.add_argument("--dtb-sha256",
+                    default="ebad4717c3e898252ee3ba45a0d44ca83faf7d94a2d21944538e7a84b6f7d1ec")
+    ap.add_argument("--tag", default="",
+                    help="inserted into output names, e.g. panel")
+    args = ap.parse_args()
+    tag = f"-{args.tag}" if args.tag else ""
     stock_vb = open(STOCK_VB, "rb").read()
     stock_dtbo = open(STOCK_DTBO, "rb").read()
-    dtb = open(OUR_DTB, "rb").read()
+    dtb = open(os.path.expanduser(args.dtb), "rb").read()
     print(f"our dtb {len(dtb)} sha256={sha(dtb)}")
-    assert len(dtb) == 82944
-    assert sha(dtb) == "ebad4717c3e898252ee3ba45a0d44ca83faf7d94a2d21944538e7a84b6f7d1ec"
+    assert sha(dtb) == args.dtb_sha256
 
     rsize = struct.unpack_from("<I", stock_vb, 24)[0]
     stock_rd = stock_vb[PAGE:PAGE + rsize]
@@ -256,21 +263,21 @@ def main():
 
     a = pack_vendor_boot(stock_vb, a_rd, dtb, cmdline)
     b = pack_vendor_boot(stock_vb, stock_rd, dtb, cmdline)
-    emit("vendor_boot-odin-7.3dtb-nomodules-trimmed-experimental-untested.img", a)
-    emit("vendor_boot-odin-7.3dtb-nomodules-trimmed-avbfooter-experimental-untested.img",
+    emit(f"vendor_boot-odin-7.3dtb{tag}-nomodules-trimmed-experimental-untested.img", a)
+    emit(f"vendor_boot-odin-7.3dtb{tag}-nomodules-trimmed-avbfooter-experimental-untested.img",
          with_footer(a, "vendor_boot"))
-    emit("vendor_boot-odin-7.3dtb-nomodules-avbfooter-96MiB-experimental-untested.img",
+    emit(f"vendor_boot-odin-7.3dtb{tag}-nomodules-avbfooter-96MiB-experimental-untested.img",
          with_footer(a, "vendor_boot", pad_to=VB_PART))
-    emit("vendor_boot-odin-7.3dtb-stockramdisk-trimmed-experimental-untested.img", b)
-    emit("vendor_boot-odin-7.3dtb-stockramdisk-trimmed-avbfooter-experimental-untested.img",
+    emit(f"vendor_boot-odin-7.3dtb{tag}-stockramdisk-trimmed-experimental-untested.img", b)
+    emit(f"vendor_boot-odin-7.3dtb{tag}-stockramdisk-trimmed-avbfooter-experimental-untested.img",
          with_footer(b, "vendor_boot"))
 
     dtbo, empty = pack_dtbo_empty39(stock_dtbo)
     print(f"empty overlay fdt {len(empty)} sha256={sha(empty)}")
-    emit("dtbo-odin-emptyoverlay39-trimmed-experimental-untested.img", dtbo)
-    emit("dtbo-odin-emptyoverlay39-trimmed-avbfooter-experimental-untested.img",
+    emit(f"dtbo-odin-emptyoverlay39{tag}-trimmed-experimental-untested.img", dtbo)
+    emit(f"dtbo-odin-emptyoverlay39{tag}-trimmed-avbfooter-experimental-untested.img",
          with_footer(dtbo, "dtbo"))
-    emit("dtbo-odin-emptyoverlay39-avbfooter-16MiB-experimental-untested.img",
+    emit(f"dtbo-odin-emptyoverlay39{tag}-avbfooter-16MiB-experimental-untested.img",
          with_footer(dtbo, "dtbo", pad_to=DTBO_STOCK_FILE))
     return products
 
