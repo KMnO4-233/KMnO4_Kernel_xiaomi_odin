@@ -33,3 +33,41 @@ a46b2cd04bdd0af5ce650f32625bede6f88653a2c9dc071238bd4f6e3907032a  dtbo39-empty-o
 f2d35190661a99e33ebc25c5b861691dd970b143e3e8971ca52ae6aeca28dd71  sm8350-xiaomi-odin-stage08-panel.dtb
 # .config (=y 3432 / =m 1465)
 69a5a1a126d32674bd8cb62841e745d37983c855ae6c8d78a44834190af9d8e8  config-7.3.10-odin-stage08-panel-lto-none
+
+# Stage 8 boot pairing (2026-12-26): stage08b-init Image + stock boot ramdisk,
+# header v3 trimmed, scripts/pack_bootimg.py --pad-to 0
+# Image input 44263936 B sha256 524a57081dd98947a3929389eaaba78fba6058effbf98b7e929736983ae5dc44
+# (stage07 DTS + stage08-B fragment; panel/PM8008 impl NOT included)
+# stock ramdisk segment 20196053 B sha256 85edb62cca035b36b1dc0cb65ae31f4abec821148e9813c69532873e3e803c5f
+# ALL UNTESTED on device, DO NOT FLASH. Doc: docs/stage08-test-guide.md
+# boot trimmed 64466944 B
+eff287aa50c14b41ee8d0633bb1d086035c0fb0de1addc0a0165dd2a6de6784c  release/boot-odin-7.3.10-stage08b-init-trimmed-experimental-untested.img
+# boot trimmed+AVB footer(EOF, deterministic salt) 64467904 B
+f3b18a6f31a5fbb15ffd0f32c785cfafb1b400c059e6d63d521a835f7317bc29  release/boot-odin-7.3.10-stage08b-init-trimmed-avbfooter-experimental-untested.img
+
+# Stage 8 panel pairing repack (2026-12-26): panel Image + panel DTB
+# Image 46131712 B sha256 467e5f9bf8d651131c69e923f0af85375d4bb69e8784ca72f5a3076c2a2992aa
+# DTB 84880 B sha256 f2d35190661a99e33ebc25c5b861691dd970b143e3e8971ca52ae6aeca28dd71
+# boot: pack_bootimg.py --pad-to 0, stock ramdisk 20196053 B 85edb62c...
+# vendor_boot/dtbo: pack_vendor_boot_stage08.py --tag panel
+# ALL experimental-untested, DO NOT FLASH without backup + explicit confirmation.
+# boot trimmed 66334720 B
+197eb55fc11c98ae5f8b51b337074979a295542527f760f3d157e952f7a93a8e  release/boot-odin-7.3.10-stage08-panel-trimmed-experimental-untested.img
+# boot trimmed+AVB footer(EOF) 66335680 B
+f3746363ddab8045fb9d4d7cedacbf8740b9819fe05a63b459e5445c4108661e  release/boot-odin-7.3.10-stage08-panel-trimmed-avbfooter-experimental-untested.img
+# vendor_boot panel nomodules trimmed 94208 B
+bbee9da7b58187d608a0f8a8d7ea5cca5de4d69d4eb2220e11c1640701ebbb30  release/vendor_boot-odin-7.3dtb-panel-nomodules-trimmed-experimental-untested.img
+# vendor_boot panel nomodules trimmed+AVB footer(EOF) 94912 B
+c1ee2d9cd1278191bc50e47e0dbf3ee45cb2ff9297d39a1a276df1d1980fe21c  release/vendor_boot-odin-7.3dtb-panel-nomodules-trimmed-avbfooter-experimental-untested.img
+# vendor_boot panel nomodules AVB footer 96MiB stock-isomorphic 100663296 B
+42b32265a40679536c28a446294d3504df5f41bc8bab07d3e32766bc2642171c  release/vendor_boot-odin-7.3dtb-panel-nomodules-avbfooter-96MiB-experimental-untested.img
+# vendor_boot panel stock-ramdisk trimmed 1925120 B
+bd67578a394218130fdb052f1cad42bcc43a338700b0218db4d5df392c947338  release/vendor_boot-odin-7.3dtb-panel-stockramdisk-trimmed-experimental-untested.img
+# vendor_boot panel stock-ramdisk trimmed+AVB footer(EOF) 1925824 B
+46b7bb1fafe4079aaaff68662a8e9af17ba8abc2ef3a31591a889558bec53d20  release/vendor_boot-odin-7.3dtb-panel-stockramdisk-trimmed-avbfooter-experimental-untested.img
+# dtbo panel-tagged empty-overlay39 trimmed 14762186 B (content identical to non-panel)
+c01fd34e10f8c86cee65abbc75c009c1ea8eccd8f0397a0d20c232c9fd3fd1f9  release/dtbo-odin-emptyoverlay39-panel-trimmed-experimental-untested.img
+# dtbo panel-tagged empty-overlay39 trimmed+AVB footer(EOF) 14766784 B
+a1926b65f5e68ca335bdfdab4f4bfe652ec1ea014855d48cecb9d54e053d8467  release/dtbo-odin-emptyoverlay39-panel-trimmed-avbfooter-experimental-untested.img
+# dtbo panel-tagged empty-overlay39 AVB footer 16MiB 16777216 B
+d3393c5f0cf81c402b68a7e5f9004716138991661ba825349efa229c2bce6883  release/dtbo-odin-emptyoverlay39-panel-avbfooter-16MiB-experimental-untested.img
